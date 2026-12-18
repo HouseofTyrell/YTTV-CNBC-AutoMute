@@ -87,3 +87,20 @@ class Nightly(unittest.TestCase):
             with self.subTest(name=name), patch.dict(self.metrics,{name:value}):
                 with self.assertRaises(ValueError):
                     nightly.accept(self.packet())
+
+    def test_active_time_is_separate_from_passive_and_unknown(self):
+        self.metrics.update(dict.fromkeys(nightly.STATUS_FIELDS + nightly.ACTIVITY_FIELDS, 0))
+        self.metrics.update(activeMs=15000, activeTuning=0, aggressiveActiveDiff=500)
+        nightly.accept(self.packet())
+        now = dt.datetime.now()
+        end = now.replace(hour=2, minute=0, second=0, microsecond=0)
+        if end <= now:
+            end += dt.timedelta(days=1)
+        result = nightly.report(end)
+        self.assertIn("Active 0.25 min · Passive 0.75 min", result)
+        self.assertIn("Last status · Passive", result)
+        self.assertIn("| aggressive | 0.0 | 0.5 |", result)
+        for name, value in [('activeMs',61000),('activeTuning',2),('aggressiveActiveDiff',1700)]:
+            with self.subTest(name=name), patch.dict(self.metrics,{name:value}):
+                with self.assertRaises(ValueError):
+                    nightly.accept(self.packet())
