@@ -22,7 +22,7 @@ function player(t, options={}, initial={}, restore=false, storage={}, held=false
   w.alert=()=>{};
   if (held) w.sessionStorage.setItem("yttv_manual_hold","1");
   if (restore) w.sessionStorage.setItem("yttp_mute_persist_v5",JSON.stringify({url:w.location.href,t:time}));
-  w.eval(script.replace(/\}\)\(\);\s*$/, 'window.api={State,NS,tick,shadowSample,shadowFlag,syncShadow,pairServer,totals,library,get predictions(){return previous}};})();'));
+  w.eval(script.replace(/\}\)\(\);\s*$/, 'window.api={State,NS,tick,updateReview,shadowSample,shadowFlag,syncShadow,pairServer,totals,library,get predictions(){return previous}};})();'));
   const {State:s,NS:ui,tick}=w.api;
   function step(line,dt=150) {
     if(line!==undefined) cc.textContent=line;
@@ -64,6 +64,8 @@ test('settings save and compact tuning controls',t=>{
   p.d.querySelector('#startTuning').click();
   assert.equal(p.ui.btnContainer.style.display,'flex');
   p.ui.tuningBtn.click();
+  assert.equal(p.ui.reviewBtn.textContent,"Tuning · 30:00");
+  p.ui.reviewBtn.click();
   assert.equal(p.ui.btnContainer.style.display,'none');
   assert.ok(p.d.querySelector('#yttp-tuning-dl'));
 });
@@ -255,6 +257,7 @@ test('encryption, retry, receipt, no text and no upload before pairing',async t=
   p.ui.muteBtn.click();p.step();
   await w.api.syncShadow(true);
   const next=packets[3].metrics;
+  assert.equal(m.activeTuning,0);assert.equal(next.activeTuning,1);assert.equal(next.activeMs,150);
   assert.equal(next.manualHold,0);assert.equal(next.flags,2);
   assert.equal(next.manualFlags,2);assert.equal(next.softFlags,1);assert.equal(next.corrections,1);
   assert.ok(!JSON.stringify(packets).includes('bird'));
@@ -390,4 +393,36 @@ test('timed session tools appear only while recording',t=>{
   assert.equal(p.s.tuningActive,false);
   assert.equal(p.ui.tuningRow.style.display,'none');
   assert.equal(p.ui.btnContainer.style.display,'flex');
+});
+test('feedback renews 30 minutes, passive predictions never renew or count as labels',t=>{
+  const p=player(t,{showTuningUI:true});
+  const {reviewBtn,softFlagBtn,flagBtn}=p.ui;
+  assert.equal(reviewBtn.textContent,'Passive');
+  p.step('hello');
+  softFlagBtn.click();
+  assert.equal(reviewBtn.textContent,'Tuning · 30:00');
+  p.step('hello',1799000);p.w.api.updateReview();
+  assert.equal(reviewBtn.textContent,'Tuning · 0:01');
+  flagBtn.click();
+  assert.equal(reviewBtn.textContent,'Tuning · 30:00');
+  p.step('hello',1799500);
+  const before=p.w.api.totals.activeMs;
+  p.step('back after this',1000);p.w.api.updateReview();
+  assert.equal(reviewBtn.textContent,'Passive');
+  assert.equal(p.w.api.totals.activeMs-before,500);
+  p.step('hello',1000);
+  assert.equal(p.w.api.totals.activeMs-before,500);
+  assert.equal(p.w.api.totals.flags,2);
+});
+test('tuning indicator starts and ends observation without recording, flags or audio changes',t=>{
+  const p=player(t,{showTuningUI:true});
+  p.ui.reviewBtn.click();
+  p.step('hello',1000);
+  p.ui.reviewBtn.click();
+  p.step('hello',1000);
+  assert.equal(p.w.api.totals.activeMs,1000);
+  assert.equal(p.w.api.totals.watched,2000);
+  assert.equal(p.w.api.totals.flags,0);
+  assert.equal(p.s.tuningActive,false);
+  assert.equal(p.video.muted,false);
 });
