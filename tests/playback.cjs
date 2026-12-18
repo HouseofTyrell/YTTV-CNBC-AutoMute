@@ -22,7 +22,7 @@ function player(t, options={}, initial={}, restore=false, storage={}, held=false
   w.alert=()=>{};
   if (held) w.sessionStorage.setItem("yttv_manual_hold","1");
   if (restore) w.sessionStorage.setItem("yttp_mute_persist_v5",JSON.stringify({url:w.location.href,t:time}));
-  w.eval(script.replace(/\}\)\(\);\s*$/, 'window.api={State,NS,tick,updateReview,shadowSample,shadowFlag,syncShadow,pairServer,totals,library,get predictions(){return previous}};})();'));
+  w.eval(script.replace(/\}\)\(\);\s*$/, 'window.api={State,NS,tick,noteAudioIntent,updateReview,shadowSample,shadowFlag,syncShadow,pairServer,totals,library,get predictions(){return previous}};})();'));
   const {State:s,NS:ui,tick}=w.api;
   function step(line,dt=150) {
     if(line!==undefined) cc.textContent=line;
@@ -143,6 +143,7 @@ test('manual mute continues across channel changes',t=>{
 test('native unmute takes priority over ad lock',t=>{
   const p=player(t);
   p.step('back after this');
+  p.w.api.noteAudioIntent({isTrusted:true,type:"keydown",key:"m",composedPath:()=>[]});
   p.video.muted=false;p.step();
   assert.equal(p.video.muted,false);
 });
@@ -480,4 +481,39 @@ test('stale prediction is explicitly unscored',t=>{
   assert.equal(snap.age,-1);
   assert.equal(Object.keys(snap.modes).length,0);
   assert.equal(p.w.api.totals.flags,0);
+});
+
+test('repeated unrequested player unmutes during an ad lock are repaired',t=>{
+  const p=player(t,{confidenceThreshold:60});
+  p.step('back after this');
+  for(let i=0;i<5;i++) {
+    p.video.muted=false;
+    p.video.dispatchEvent(new p.w.Event('volumechange'));
+    assert.equal(p.video.muted,true);
+    assert.equal(p.s.manualOverrideUntil,0);
+    p.step(undefined,1500);
+  }
+  p.step('and we are back');
+  assert.equal(p.video.muted,false);
+});
+test('unmute control click still overrides the ad lock temporarily',t=>{
+  const p=player(t);
+  p.step('back after this');
+  const btn=p.d.createElement('button');
+  btn.setAttribute('aria-label','Unmute (m)');
+  p.w.api.noteAudioIntent({isTrusted:true,type:'pointerdown',composedPath:()=>[btn]});
+  p.video.muted=false;
+  p.step();
+  assert.equal(p.video.muted,false);
+  p.step(undefined,8100);
+  assert.equal(p.video.muted,true);
+});
+test('unrelated clicks and expired gestures do not release commercial mute',t=>{
+  const p=player(t);
+  p.step('back after this');
+  p.w.api.noteAudioIntent({isTrusted:true,type:'keydown',key:'m',composedPath:()=>[]});
+  p.step(undefined,1100);
+  p.w.api.noteAudioIntent({isTrusted:true,type:'pointerdown',composedPath:()=>[p.video]});
+  p.video.muted=false;p.step();
+  assert.equal(p.video.muted,true);
 });
