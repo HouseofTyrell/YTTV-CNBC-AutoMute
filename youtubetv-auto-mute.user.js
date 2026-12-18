@@ -2,7 +2,7 @@
 // @name         YTTV Auto-Mute (v5.1.0)
 // @namespace    http://tampermonkey.net/
 // @description  Mute YouTube TV commercial breaks using captions and player signals. Includes optional start muted and local diagnostics.
-// @version      5.1.4
+// @version      5.1.5
 // @updateURL    https://raw.githubusercontent.com/HouseofTyrell/YTTV-CNBC-AutoMute/main/youtubetv-auto-mute.user.js
 // @downloadURL  https://raw.githubusercontent.com/HouseofTyrell/YTTV-CNBC-AutoMute/main/youtubetv-auto-mute.user.js
 // @match        https://tv.youtube.com/watch/*
@@ -1361,7 +1361,7 @@
       _passiveFlushTimer = null;
       if (!clearing && _passiveDirty) {
         kvSet(PASSIVE_LOG_KEY, State.passiveLog);
-        kvSet(PASSIVE_META_KEY, { sessionStart: State.passiveSessionStart, version: '5.1.4' });
+        kvSet(PASSIVE_META_KEY, { sessionStart: State.passiveSessionStart, version: '5.1.5' });
         _passiveDirty = false;
       }
     }, 10000);
@@ -1382,7 +1382,7 @@
       .filter(r => r.event === 'boundary')
       .map(r => ({ type: r.type, t: r.t, trigger: r.trigger }));
     const report = {
-      version: '5.1.4',
+      version: '5.1.5',
       format: 'passive_log',
       sessionStart: new Date(State.passiveSessionStart).toISOString(),
       savedAt: new Date().toISOString(),
@@ -1400,7 +1400,7 @@
     const pad = n => String(n).padStart(2, '0');
     const d = new Date(State.passiveSessionStart);
     const n = new Date();
-    const name = `yttp_passive_${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}-${pad(n.getHours())}${pad(n.getMinutes())}_v5.1.4.json`;
+    const name = `yttp_passive_${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}-${pad(n.getHours())}${pad(n.getMinutes())}_v5.1.5.json`;
     downloadText(name, JSON.stringify(report, null, 2));
     log('Passive log auto-saved:', name, `(${State.passiveLog.length} entries)`);
   }
@@ -1447,6 +1447,23 @@
     }
   }
 
+  // A volumechange event alone cannot distinguish a player reset from an unmute.
+  let nativeIntentUntil = 0;
+  function noteAudioIntent(event) {
+    if (!event.isTrusted || State.manualMuteActive || !State.enabled || !State.videoRef) return;
+    const key = event.type === 'keydown';
+    if (key && (event.ctrlKey || event.metaKey || event.altKey ||
+        event.target?.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(event.target?.tagName))) return;
+    const control = event.composedPath().some(node =>
+      node.matches?.('.ytp-mute-button,.ytp-volume-panel,.ytp-volume-slider,[aria-label*="unmute" i],[aria-label*="volume" i]'));
+    if (key ? (event.key?.toLowerCase() === 'm' || (control && ['Enter',' ','ArrowUp','ArrowDown'].includes(event.key))) : control) {
+      nativeIntentUntil = Date.now() + 1000;
+    }
+  }
+  for (const type of ['pointerdown','click','keydown']) {
+    window.addEventListener(type,noteAudioIntent,true);
+  }
+
   function onVolumeChange(event) {
     const video = event.currentTarget;
     if (State.manualMuteActive) {
@@ -1461,6 +1478,15 @@
     const a = audio, v = a.video;
     const changedVolume = v.volume !== a.expected;
     if (!changedVolume && v.muted === a.expectedMute) return;
+    // Only repair a hard mute we own during a confirmed ad lock.
+    if (a.hard && !a.frame && !v.muted && v === State.videoRef &&
+        State.enabled && !State.manualMuteActive && State.autoMuted && State.lastMuteState &&
+        Date.now() < State.adLockUntil && Date.now() >= State.manualOverrideUntil &&
+        Date.now() >= nativeIntentUntil) {
+      a.expected = a.volume = v.volume;
+      v.muted = true;
+      return;
+    }
     // Native controls and other player changes take priority over a pending fade.
     if (a.frame) {
       cancelAnimationFrame(a.frame);
@@ -1627,6 +1653,7 @@
       }
     }
     if (video === State.videoRef) return;
+    nativeIntentUntil = 0;
     State.videoRef?.removeEventListener('volumechange', onVolumeChange);
     if (audio?.video !== video) releaseAudio();
     State.videoRef = video;
@@ -2251,7 +2278,7 @@
     const flags = State.tuningFlags;
     const mutedCount = snaps.filter(s => s.autoMuted).length;
     const report = {
-      version: '5.1.4',
+      version: '5.1.5',
       reportType: 'tuning_session',
       sessionId: 'tuning-' + new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19),
       startTime: new Date(State.tuningStartMs).toISOString(),
@@ -2475,7 +2502,7 @@
 
     panel.innerHTML = _html(`
       <div style="display:flex;align-items:center;gap:8px;padding:10px 12px;border-bottom:1px solid #333;">
-        <div style="font-weight:600;font-size:14px;">YTTV Auto-Mute v5.1.4 — Settings</div>
+        <div style="font-weight:600;font-size:14px;">YTTV Auto-Mute v5.1.5 — Settings</div>
         <div style="margin-left:auto;display:flex;gap:8px;">
           <button id="yttp-save" style="${btnS}">Save & Apply</button>
           <button id="yttp-close" style="${btnS};background:#444">Close</button>
@@ -2619,7 +2646,7 @@
       State.passiveSessionStart = Date.now();
       State.passiveLog = [];
     }
-    passiveEvent('session_start', { version: '5.1.4', url: location.href });
+    passiveEvent('session_start', { version: '5.1.5', url: location.href });
     schedulePassiveFlush();
   }
   startPassiveSaveTimer();
@@ -2636,9 +2663,9 @@
     if (S.passiveLogging) {
       passiveEvent('session_end');
       kvSet(PASSIVE_LOG_KEY, State.passiveLog);
-      kvSet(PASSIVE_META_KEY, { sessionStart: State.passiveSessionStart, version: '5.1.4' });
+      kvSet(PASSIVE_META_KEY, { sessionStart: State.passiveSessionStart, version: '5.1.5' });
       passiveAutoSave();
     }
   });
-  log('Booted v5.1.4',{signals:SignalCollector.signals.length,phraseCategories:Object.keys(PhraseIndex.lists).length,confidenceThreshold:S.confidenceThreshold,hideCaptions:S.hideCaptions,confidenceMeter:S.showConfidenceMeter,hudSlider:S.showHudSlider});
+  log('Booted v5.1.5',{signals:SignalCollector.signals.length,phraseCategories:Object.keys(PhraseIndex.lists).length,confidenceThreshold:S.confidenceThreshold,hideCaptions:S.hideCaptions,confidenceMeter:S.showConfidenceMeter,hudSlider:S.showHudSlider});
 })();
