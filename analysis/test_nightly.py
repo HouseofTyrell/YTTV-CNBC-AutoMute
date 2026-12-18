@@ -141,3 +141,32 @@ class Nightly(unittest.TestCase):
         flag=self.example_flag() | dict(age=-1, modes={}, signals=[])
         nightly.accept(self.flag_packet(flag))
         self.assertIn('Excluded from comparisons', ' '.join(nightly.flag_lines(flag)))
+
+    def test_hold_comparison_excludes_legacy_samples(self):
+        nightly.accept(self.packet())
+        self.metrics.update(dict.fromkeys(nightly.STATUS_FIELDS + nightly.ACTIVITY_FIELDS + nightly.HOLD_FIELDS,0))
+        self.metrics.update(productionMuted=10000,breakHoldMuted=12000,breakHoldDiff=2000,bridged=1)
+        with patch('nightly.time.time', return_value=self.stamp):
+            iv=os.urandom(12)
+            new=dict(id='c'*32,stamp=self.stamp,metrics=self.metrics)
+            nightly.accept(iv+AESGCM(self.key).encrypt(iv,json.dumps(new).encode(),b'yttv-1'))
+        now=dt.datetime.now()
+        end=now.replace(hour=2,minute=0,second=0,microsecond=0)
+        if end<=now:
+            end+=dt.timedelta(days=1)
+        result=nightly.report(end)
+        self.assertIn('Playback 2.0 min',result)
+        self.assertIn('Same uploads only · 1.0 min',result)
+        self.assertIn('Short gaps bridged 1',result)
+        self.assertIn('| Break Hold | 12.0',result)
+        self.metrics['breakHoldDiff']=0
+        with self.assertRaises(ValueError):
+            nightly.accept(self.packet())
+
+    def test_hold_snapshot_and_legacy_snapshot(self):
+        flag=self.example_flag()
+        nightly.validate_snapshot(flag,self.stamp)
+        self.assertNotIn('Break Hold',' '.join(nightly.flag_lines(flag)))
+        flag['modes']['breakHold']=dict(flag['modes']['production'],mute=True,reason='HOLD_WAIT',lock=4)
+        nightly.validate_snapshot(flag,self.stamp)
+        self.assertIn('Break Hold | mute | yes',' '.join(nightly.flag_lines(flag)))
