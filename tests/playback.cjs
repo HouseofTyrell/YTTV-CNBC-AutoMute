@@ -248,6 +248,15 @@ test('encryption, retry, receipt, no text and no upload before pairing',async t=
   assert.ok(packets[2].metrics.watched>0);
   assert.equal(p.video.muted,true);
   assert.equal(packets[2].metrics.productionMuted,150);
+  const m=packets[2].metrics;
+  assert.equal(m.manualHold,1);assert.equal(m.playerMuted,1);
+  assert.equal(m.manualMs,m.watched);
+  p.ui.softFlagBtn.click();p.ui.flagBtn.click();
+  p.ui.muteBtn.click();p.step();
+  await w.api.syncShadow(true);
+  const next=packets[3].metrics;
+  assert.equal(next.manualHold,0);assert.equal(next.flags,2);
+  assert.equal(next.manualFlags,2);assert.equal(next.softFlags,1);assert.equal(next.corrections,1);
   assert.ok(!JSON.stringify(packets).includes('bird'));
   assert.equal(p.saved.yttv_outbox_1.length,0);
 });
