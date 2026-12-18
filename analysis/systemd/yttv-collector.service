@@ -1,0 +1,12 @@
+[Unit]
+Description=Auto-Mute encrypted LAN summaries
+StartLimitIntervalSec=0
+[Service]
+ExecStart=/usr/bin/python3 -I %h/.local/lib/yttv/nightly.py serve --bind 10.0.0.180
+Restart=on-failure
+RestartSec=30
+NoNewPrivileges=yes
+UMask=0077
+MemoryMax=128M
+[Install]
+WantedBy=default.target
