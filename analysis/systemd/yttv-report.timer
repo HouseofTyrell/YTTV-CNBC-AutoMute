@@ -1,0 +1,8 @@
+[Unit]
+Description=Nightly Auto-Mute summary at 02:00 Mountain time
+[Timer]
+OnCalendar=*-*-* 02:00:00 America/Denver
+Persistent=true
+AccuracySec=1min
+[Install]
+WantedBy=timers.target
