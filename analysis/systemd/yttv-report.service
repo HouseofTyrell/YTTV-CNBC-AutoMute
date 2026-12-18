@@ -1,0 +1,8 @@
+[Unit]
+Description=Summarize Auto-Mute shadow decisions
+[Service]
+Type=oneshot
+UMask=0077
+NoNewPrivileges=yes
+ExecStart=/usr/bin/python3 -I %h/.local/lib/yttv/nightly.py report
+StandardOutput=null
