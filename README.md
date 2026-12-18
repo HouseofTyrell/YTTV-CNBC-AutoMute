@@ -93,7 +93,7 @@ The score starts at 50. The default threshold is 65. Strong individual signals c
 - The four states are program, suspected ad, commercial and suspected return. A player ad marker takes priority over captions. An explicit break cue takes priority over a generic teaser.
 - The current caption and a window of five recent captions share one set of observation counters. Repeated polls and appended text do not add program votes. Strong return phrases can release audio immediately. The default quorum uses three distinct program lines and a 350 ms debounce.
 - Strong ad evidence can hold mute for 45 seconds. A frozen cue cannot renew that timer indefinitely. Missing captions alone cannot trigger mute before the script has seen captions. A 15-second startup grace period and 2.5-second loss gate apply. Isolated loss reaches the default threshold after about 5.8 seconds. After 15 seconds of missing or unchanged text the script stops trusting captions and lets any existing lock expire.
-- If the script muted the player it restores the original volume, including quiet levels. Fresh installations fade in over 800 ms. Set the ramp to zero for immediate return. Outside the manual hold, a native unmute temporarily overrides automation for eight seconds by default.
+- If the script muted the player it restores the original volume, including quiet levels. Fresh installations fade in over 800 ms. Set the ramp to zero for immediate return. During an active ad lock, the script reasserts its own mute if the player resets it. Outside manual hold, an unmute following a recognized player volume control or M key temporarily overrides automation for eight seconds by default. Unrecognized shortcuts may be treated as player resets.
 - A recent automatic mute can carry over for up to 30 seconds on a same-tab reload of the same URL. Start muted is independent of this protection.
 
 ## Tuning and privacy
@@ -186,4 +186,4 @@ Developed for CNBC and financial news viewers on YouTube TV. Optimized for finan
 
 ---
 
-**Current script version**: 5.1.4
+**Current script version**: 5.1.5
