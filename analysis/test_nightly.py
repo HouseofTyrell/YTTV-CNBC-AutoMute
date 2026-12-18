@@ -193,3 +193,28 @@ class Nightly(unittest.TestCase):
         del self.metrics['legacy516Muted']
         with self.assertRaises(ValueError):
             nightly.accept(self.packet())
+
+    def test_v53_reports_production_hold_and_unheld_baseline(self):
+        self.metrics.update(dict.fromkeys(nightly.STATUS_FIELDS + nightly.ACTIVITY_FIELDS +
+                                          nightly.HOLD_FIELDS + nightly.FIELDS53, 0))
+        self.metrics.update(productionMuted=20000, legacy520Muted=5000, legacy520Diff=15000,
+                            breakHoldMuted=11000, breakHoldDiff=9000, hold30Muted=35000,
+                            hold30Diff=15000, hold15Delayed=1, hold15DelayMs=15000)
+        nightly.accept(self.packet())
+        flag = self.example_flag()
+        for mode in nightly.MODES53:
+            flag['modes'].setdefault(mode, dict(flag['modes']['production']))
+        flag['modes']['production'].update(mute=True, reason='HOLD_WAIT', lock=12)
+        nightly.accept(self.flag_packet(flag))
+        now = dt.datetime.now()
+        end = now.replace(hour=2, minute=0, second=0, microsecond=0)
+        report = nightly.report(end if end > now else end + dt.timedelta(days=1))
+        self.assertIn('## v5.3 comparison', report)
+        self.assertNotIn('## v5.2 comparison', report)
+        self.assertIn('| Production (15s) | 20.0', report)
+        self.assertIn('| v5.2.0 | 5.0 | 15.0', report)
+        self.assertIn('| 15s | 0 | 1 | 15.0 |', report)
+        self.assertIn('| v5.2.0 | play | no', report)
+        self.metrics['legacy520Diff'] = 0
+        with self.assertRaises(ValueError):
+            nightly.accept(self.packet())
