@@ -34,10 +34,21 @@ HOLD_FIELDS = ['bridged','delayed','delayMs'] + [
     'breakHold'+suffix for suffix in ('Muted','Diff','Changes','Correct','ActiveMuted','ActiveDiff')
 ]
 
+EXTRA_MODES = ['legacy516', 'hold15', 'hold30']
+MODES52 = ALL_MODES + EXTRA_MODES
+FIELDS52 = [m + suffix for m in EXTRA_MODES
+            for suffix in ('Muted','Diff','Changes','Correct','ActiveMuted','ActiveDiff')] + [
+    m + suffix for m in ('hold15','hold30') for suffix in ('Bridged','Delayed','DelayMs')
+]
+LABELS = {'legacy516':'v5.1.6', 'hold15':'Break Hold 15s', 'hold30':'Break Hold 30s',
+          'breakHold':'Break Hold', 'production':'Production'}
+
 REASONS = {
+    'corroborated': 'Multiple program cues during lock',
+    'CC_EXTENSION': 'Caption outage grace period',
     'HOLD_WAIT': 'Waiting for return confirmation',
     'HOLD_CONFIRMED': 'Two distinct program lines',
-    'HOLD_TIMEOUT': 'Six-second hold expired',
+    'HOLD_TIMEOUT': 'Hold expired',
     'PLAYER_AD': 'Player marked an ad',
     'AD_LOCK': 'Ad lock still active',
     'CC_UNAVAILABLE': 'Captions unavailable',
@@ -74,7 +85,7 @@ def validate_snapshot(s, stamp):
         if s['modes'] or s['signals']:
             raise ValueError()
         return
-    if set(s['modes']) not in (set(MODES), set(ALL_MODES)):
+    if set(s['modes']) not in (set(MODES), set(ALL_MODES), set(MODES52)):
         raise ValueError()
     for name, m in s['modes'].items():
         if (not isinstance(m, dict) or set(m) != set('mute score threshold reason bonus lock votes'.split()) or
@@ -103,8 +114,8 @@ def flag_lines(s):
               '|---|---|---|---|---|']
     for mode in s['modes']:
         m = s['modes'][mode]
-        if mode == 'breakHold':
-            mode = 'Break Hold'
+        if mode != 'production':
+            mode = LABELS.get(mode, mode)
         prediction = 'mute' if m['mute'] else 'play'
         match = 'yes' if m['mute'] == (s['expected'] == 'ad') else 'no'
         why = [REASONS[m['reason']]]
@@ -116,7 +127,7 @@ def flag_lines(s):
             why.append(f"program votes {m['votes']}")
         lines.append(f"| {mode} | {prediction} | {match} | {m['score']} / {m['threshold']} | {', '.join(why)} |")
     cues = ', '.join(f'{name} {weight:+}' for name, weight in s['signals'])
-    return lines + ['', 'Shared cues · ' + (cues or 'none')]
+    return lines + ['', 'Production cues · ' + (cues or 'none')]
 
 
 def initialize():
@@ -129,6 +140,10 @@ def initialize():
         db.execute('CREATE TABLE IF NOT EXISTS snapshots(id TEXT PRIMARY KEY, stamp INTEGER, payload TEXT)')
         db.execute('CREATE INDEX IF NOT EXISTS snapshot_time ON snapshots(stamp)')
         db.execute('CREATE TABLE IF NOT EXISTS batches(id TEXT PRIMARY KEY, stamp INTEGER, metrics TEXT)')
+
+
+def hold_field(mode, key):
+    return key if mode == 'breakHold' else mode + key[0].upper() + key[1:]
 
 
 def accept(data):
@@ -150,7 +165,8 @@ def accept(data):
         return uid
     if not isinstance(counts, dict) or set(counts) not in (set(FIELDS), set(FIELDS + STATUS_FIELDS),
             set(FIELDS + STATUS_FIELDS + ACTIVITY_FIELDS),
-            set(FIELDS + STATUS_FIELDS + ACTIVITY_FIELDS + HOLD_FIELDS)):
+            set(FIELDS + STATUS_FIELDS + ACTIVITY_FIELDS + HOLD_FIELDS),
+            set(FIELDS + STATUS_FIELDS + ACTIVITY_FIELDS + HOLD_FIELDS + FIELDS52)):
         raise ValueError()
     if any(type(v) is not int or not (-1 if k == 'playerMuted' else 0) <= v <= 86400000
            for k, v in counts.items()):
@@ -160,11 +176,14 @@ def accept(data):
                 counts['manualMs'] > counts['watched'] or counts['manualFlags'] > counts['flags'] or
                 counts['corrections'] + counts['softFlags'] != counts['flags']):
             raise ValueError()
-    modes = ALL_MODES if 'bridged' in counts else MODES
-    if 'bridged' in counts:
-        if (counts['breakHoldMuted'] != counts['productionMuted'] + counts['breakHoldDiff'] or
-                counts['breakHoldActiveMuted'] != counts['productionActiveMuted'] + counts['breakHoldActiveDiff'] or
-                counts['delayMs'] > counts['delayed'] * 10000):
+    modes = MODES52 if 'legacy516Muted' in counts else ALL_MODES if 'bridged' in counts else MODES
+    for mode, limit in [('breakHold',6000), ('hold15',15000), ('hold30',30000)]:
+        if mode not in modes:
+            continue
+        delayed, delay_ms = [hold_field(mode, k) for k in ('delayed','delayMs')]
+        if (counts[mode+'Muted'] != counts['productionMuted'] + counts[mode+'Diff'] or
+                counts[mode+'ActiveMuted'] != counts['productionActiveMuted'] + counts[mode+'ActiveDiff'] or
+                counts[delay_ms] > counts[delayed] * (limit + 4000)):
             raise ValueError()
     if 'activeTuning' in counts:
         if counts['activeTuning'] not in (0,1) or counts['activeMs'] > counts['watched']:
@@ -219,7 +238,8 @@ def report(now=None):
     if end > now:
         end -= dt.timedelta(days=1)
     start = end - dt.timedelta(days=1)
-    totals = dict.fromkeys(FIELDS + STATUS_FIELDS + ACTIVITY_FIELDS + HOLD_FIELDS, 0)
+    totals = dict.fromkeys(FIELDS + STATUS_FIELDS + ACTIVITY_FIELDS + HOLD_FIELDS + FIELDS52, 0)
+    current = dict.fromkeys(totals, 0)
     paired = dict.fromkeys(totals, 0)
     covered = classified = 0
     activity_covered = 0
@@ -238,7 +258,9 @@ def report(now=None):
                 latest = counts
             for field, value in counts.items():
                 totals[field] += value
-                if 'bridged' in counts:
+                if 'legacy516Muted' in counts:
+                    current[field] += value
+                elif 'bridged' in counts:
                     paired[field] += value
         snapshots = [json.loads(row[0]) for row in db.execute(
             'SELECT payload FROM snapshots WHERE stamp >= ? AND stamp < ? ORDER BY stamp, rowid',
@@ -277,6 +299,21 @@ def report(now=None):
             matched = f"{paired[m+'Correct']}/{paired['flags']}" if paired['flags'] else 'None labeled'
             out.append(f"| {label} | {paired[m+'Muted']/1000:.1f} | {paired[m+'Changes']} | "
                        f"{paired[m+'ActiveDiff']/1000:.1f} | {matched} |")
+    if current['watched'] or current['flags']:
+        out.extend(['', '## v5.2 comparison', '',
+                    f"Same uploads only · {current['watched']/60000:.1f} min · {current['activeMs']/60000:.1f} min active",
+                    '', '| Mode | Muted (s) | Disagreement (s) | Active disagreement (s) | Changes | Matched flags |',
+                    '|---|---:|---:|---:|---:|---:|'])
+        for m in MODES52:
+            matched = f"{current[m+'Correct']}/{current['flags']}" if current['flags'] else 'None labeled'
+            out.append(f"| {LABELS.get(m,m)} | {current[m+'Muted']/1000:.1f} | {current[m+'Diff']/1000:.1f} | "
+                       f"{current[m+'ActiveDiff']/1000:.1f} | {current[m+'Changes']} | {matched} |")
+        out.extend(['', '| Hold | Gaps bridged | Delayed releases | Total release delay (s) |',
+                    '|---|---:|---:|---:|'])
+        for seconds, mode in [(6,'breakHold'), (15,'hold15'), (30,'hold30')]:
+            bridges, releases, delay = [current[hold_field(mode, key)] for key in ('bridged','delayed','delayMs')]
+            out.append(f'| {seconds}s | {bridges} | {releases} | {delay/1000:.1f} |')
+        out.append('Bridged gaps count a production re-mute during a hold. Only flags supply labels.')
     if latest is not None:
         held = 'on' if latest['manualHold'] else 'off'
         player = {-1:'unavailable', 0:'off', 1:'on'}[latest['playerMuted']]
@@ -289,7 +326,7 @@ def report(now=None):
     if snapshots:
         out.extend(['', '## Individual flags', '',
                     'Labels follow your feedback. Times use the click timestamp. Predictions precede the action.',
-                    'Scores share production cues. Thresholds, decision history and fingerprint bonuses can differ.'])
+                    'Listed cues are from production. The v5.1.6 baseline scores independently. Thresholds, decision history and fingerprint bonuses can differ.'])
         for snapshot in sorted(snapshots, key=lambda s: s['at']):
             out.extend(flag_lines(snapshot))
     reports = ROOT / 'reports'
