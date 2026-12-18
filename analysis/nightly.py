@@ -29,6 +29,86 @@ ACTIVITY_FIELDS = ['activeTuning','activeMs'] + [
 ]
 
 
+REASONS = {
+    'PLAYER_AD': 'Player marked an ad',
+    'AD_LOCK': 'Ad lock still active',
+    'CC_UNAVAILABLE': 'Captions unavailable',
+    'returnFromBreak': 'Return phrase',
+    'programAllow': 'Recognized program phrase',
+    'correction': 'Previous correction',
+    'anchorOrSpeaker': 'Anchor or speaker broke lock',
+    'CONFIDENCE_HIGH': 'Score reached threshold',
+    'PROGRAM_QUORUM_MET': 'Enough program votes',
+    'CHECKING_RETURN': 'Holding mute pending return',
+    'CHECKING_AD': 'Waiting for stronger ad evidence',
+    'LOW_CONFIDENCE': 'Score below ad range',
+}
+SIGNALS = set("""domAdShowing hardPhrase breakCue brandDetected adContext ctaDetected offerDetected
+urlOrPhone textFeatures caseShift imperativeVoice shortPunchyLines captionLoss captionGapReturn
+captionBottomed testimonialAd programAllow returnFromBreak anchorName guestIntro segmentName
+speakerMarker conversational correction mildGate""".split())
+
+
+def validate_snapshot(s, stamp):
+    def number(v, lo, hi):
+        return type(v) is int and lo <= v <= hi
+
+    if (not isinstance(s, dict) or
+            set(s) != set('at kind expected reviewing hold player override age modes signals'.split()) or
+            not number(s['at'], stamp*1000, stamp*1000+999) or
+            s['kind'] not in ('correction', 'flag') or s['expected'] not in ('ad', 'show') or
+            type(s['reviewing']) is not bool or type(s['hold']) is not bool or
+            not number(s['player'], -1, 1) or s['override'] not in ('manual','paused','unmute','mute','auto') or
+            not number(s['age'], -1, 3000) or not isinstance(s['modes'], dict) or
+            not isinstance(s['signals'], list) or len(s['signals']) > len(SIGNALS)):
+        raise ValueError()
+    if s['age'] == -1:
+        if s['modes'] or s['signals']:
+            raise ValueError()
+        return
+    if set(s['modes']) != set(MODES):
+        raise ValueError()
+    for name, m in s['modes'].items():
+        if (not isinstance(m, dict) or set(m) != set('mute score threshold reason bonus lock votes'.split()) or
+                type(m['mute']) is not bool or not number(m['score'], -1, 100) or
+                not number(m['threshold'], 0, 100) or not isinstance(m['reason'], str) or
+                m['reason'] not in REASONS or not number(m['lock'], 0, 120) or
+                not number(m['votes'], 0, 6) or not number(m['bonus'], 0, 20) or
+                m['bonus'] not in (0, 20 if name == 'adaptive' else 0)):
+            raise ValueError()
+    for pair in s['signals']:
+        if (not isinstance(pair, list) or len(pair) != 2 or not isinstance(pair[0], str) or
+                pair[0] not in SIGNALS or not number(pair[1], -100, 10000)):
+            raise ValueError()
+
+
+def flag_lines(s):
+    when = dt.datetime.fromtimestamp(s['at']/1000).strftime('%H:%M:%S.%f')[:-3]
+    player = {-1:'unknown', 0:'unmuted', 1:'muted'}[s['player']]
+    status = 'active' if s['reviewing'] else 'passive'
+    lines = ['', f"### {when} · {s['kind']} · labeled {s['expected']}", '',
+             f"Before feedback · {status} · player {player} · audio control {s['override']}"]
+    if s['age'] == -1:
+        return lines + ['No recent playback decision. Excluded from comparisons.']
+    lines += [f"Prediction age {s['age']} ms", '',
+              '| Mode | Prediction | Matches label | Score / threshold | Why |',
+              '|---|---|---|---|---|']
+    for mode in MODES:
+        m = s['modes'][mode]
+        prediction = 'mute' if m['mute'] else 'play'
+        match = 'yes' if m['mute'] == (s['expected'] == 'ad') else 'no'
+        why = [REASONS[m['reason']]]
+        if m['bonus']:
+            why.append(f"fingerprint +{m['bonus']}")
+        if m['lock']:
+            why.append(f"lock {m['lock']}s")
+        if m['votes']:
+            why.append(f"program votes {m['votes']}")
+        lines.append(f"| {mode} | {prediction} | {match} | {m['score']} / {m['threshold']} | {', '.join(why)} |")
+    cues = ', '.join(f'{name} {weight:+}' for name, weight in s['signals'])
+    return lines + ['', 'Shared cues · ' + (cues or 'none')]
+
+
 def initialize():
     ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
     key = ROOT / 'pairing.txt'
@@ -36,6 +116,8 @@ def initialize():
         with key.open('x') as f:
             f.write(secrets.token_hex(32) + '\n')
     with sqlite3.connect(ROOT / 'stats.sqlite') as db:
+        db.execute('CREATE TABLE IF NOT EXISTS snapshots(id TEXT PRIMARY KEY, stamp INTEGER, payload TEXT)')
+        db.execute('CREATE INDEX IF NOT EXISTS snapshot_time ON snapshots(stamp)')
         db.execute('CREATE TABLE IF NOT EXISTS batches(id TEXT PRIMARY KEY, stamp INTEGER, metrics TEXT)')
 
 
@@ -43,13 +125,19 @@ def accept(data):
     key = bytes.fromhex((ROOT / 'pairing.txt').read_text().strip())
     raw = AESGCM(key).decrypt(data[:12], data[12:], b'yttv-1')
     batch = json.loads(raw)
-    if not isinstance(batch, dict) or set(batch) != {'id','stamp','metrics'}:
+    if not isinstance(batch, dict) or set(batch) not in ({'id','stamp','metrics'}, {'id','stamp','snapshot'}):
         raise ValueError()
-    uid, stamp, counts = batch['id'], batch['stamp'], batch['metrics']
+    uid, stamp, counts = batch['id'], batch['stamp'], batch.get('metrics')
     if not isinstance(uid, str) or not re.fullmatch('[a-f0-9]{32}', uid):
         raise ValueError()
     if type(stamp) is not int or not -60 <= time.time() - stamp <= 86400:
         raise ValueError()
+    if 'snapshot' in batch:
+        validate_snapshot(batch['snapshot'], stamp)
+        with sqlite3.connect(ROOT / 'stats.sqlite') as db:
+            db.execute('INSERT OR IGNORE INTO snapshots VALUES(?,?,?)',
+                       (uid, stamp, json.dumps(batch['snapshot'])))
+        return uid
     if not isinstance(counts, dict) or set(counts) not in (set(FIELDS), set(FIELDS + STATUS_FIELDS),
             set(FIELDS + STATUS_FIELDS + ACTIVITY_FIELDS)):
         raise ValueError()
@@ -90,7 +178,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         try:
             size = int(self.headers.get('Content-Length', '0'))
-            if self.path != '/v1' or not 28 <= size <= 4096:
+            if self.path != '/v1' or not 28 <= size <= 8192:
                 raise ValueError()
             uid = accept(bytes.fromhex(self.rfile.read(size).decode("ascii")))
         except (ValueError, TypeError, InvalidTag, TimeoutError, RecursionError):
@@ -132,6 +220,10 @@ def report(now=None):
                 latest = counts
             for field, value in counts.items():
                 totals[field] += value
+        snapshots = [json.loads(row[0]) for row in db.execute(
+            'SELECT payload FROM snapshots WHERE stamp >= ? AND stamp < ? ORDER BY stamp, rowid',
+            (start.timestamp(), end.timestamp()))]
+        db.execute('DELETE FROM snapshots WHERE stamp < ?', (time.time() - 31*86400,))
         db.execute('DELETE FROM batches WHERE stamp < ?', (time.time() - 31*86400,))
     out = [f'# Auto-Mute · {start:%Y-%m-%d %H:%M} to {end:%Y-%m-%d %H:%M} local time', '']
     if not totals['watched']:
@@ -163,6 +255,12 @@ def report(now=None):
                     f"Corrections {totals['corrections']} · Soft flags {totals['softFlags']} · Flags while held {totals['manualFlags']}"])
     if totals['watched'] > covered or totals['flags'] > classified:
         out.append(f"Older clients omitted mute status for {(totals['watched']-covered)/60000:.2f} min and flag types for {totals['flags']-classified} flags.")
+    if snapshots:
+        out.extend(['', '## Individual flags', '',
+                    'Labels follow your feedback. Times use the click timestamp. Predictions precede the action.',
+                    'Scores share production cues. Thresholds, decision history and fingerprint bonuses can differ.'])
+        for snapshot in sorted(snapshots, key=lambda s: s['at']):
+            out.extend(flag_lines(snapshot))
     reports = ROOT / 'reports'
     reports.mkdir(exist_ok=True)
     content = '\n'.join(out) + '\n'
