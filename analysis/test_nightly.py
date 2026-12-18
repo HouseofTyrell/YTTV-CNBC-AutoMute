@@ -170,3 +170,26 @@ class Nightly(unittest.TestCase):
         flag['modes']['breakHold']=dict(flag['modes']['production'],mute=True,reason='HOLD_WAIT',lock=4)
         nightly.validate_snapshot(flag,self.stamp)
         self.assertIn('Break Hold | mute | yes',' '.join(nightly.flag_lines(flag)))
+
+    def test_v52_metrics_and_snapshot(self):
+        self.metrics.update(dict.fromkeys(nightly.STATUS_FIELDS + nightly.ACTIVITY_FIELDS +
+                                          nightly.HOLD_FIELDS + nightly.FIELDS52, 0))
+        self.metrics.update(legacy516Muted=5000, legacy516Diff=5000, hold30Delayed=1,
+                            hold30DelayMs=30000, hold30Muted=30000, hold30Diff=30000)
+        nightly.accept(self.packet())
+        flag = self.example_flag()
+        for mode in nightly.MODES52:
+            flag['modes'].setdefault(mode, dict(flag['modes']['production'], reason='CC_EXTENSION'))
+        nightly.accept(self.flag_packet(flag))
+        now = dt.datetime.now()
+        end = now.replace(hour=2, minute=0, second=0, microsecond=0)
+        report = nightly.report(end if end > now else end + dt.timedelta(days=1))
+        self.assertIn('| v5.1.6 | 5.0 | 5.0 |', report)
+        self.assertIn('| 30s | 0 | 1 | 30.0 |', report)
+        self.assertIn('Caption outage grace period', report)
+        self.metrics['hold30DelayMs'] = 35000
+        with self.assertRaises(ValueError):
+            nightly.accept(self.packet())
+        del self.metrics['legacy516Muted']
+        with self.assertRaises(ValueError):
+            nightly.accept(self.packet())
