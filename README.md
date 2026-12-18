@@ -95,7 +95,11 @@ Enable **Tuning → Show correction and flag buttons over video** to keep both c
 - **Mute ad / Unmute show** records a correction and switches automatic playback. During manual hold or paused automation the button reads **Mark ad / Mark show** and leaves your audio setting in place.
 - **Flag only** records the opposite of the current automatic prediction without changing audio or the ad lock. Hover to see which error will be recorded.
 
-Select **Tuning → Start tuning** for a five-minute diagnostic session. **Stop session** and **+1 Min** appear on the second row only while recording. Stop to review the summary and optionally add feedback or download JSON.
+The **Passive** button starts a 30-minute active tuning window. Either feedback button also starts or renews it. The green **Tuning** countdown returns to Passive after 30 minutes without feedback. Click it to end early. A page reload starts passive. Automatic decisions, mute changes and scoring activity cannot renew this window. Manual mute stays independent.
+
+The paired overnight report separates active, passive and unknown playback. It includes a second comparison table limited to active time. Both tables describe predictions. Unflagged playback is never a verified correct prediction. The timer is a proxy for attention, not proof of continuous viewing.
+
+Select **Tuning → Start recording** for a five-minute diagnostic session. This also starts active tuning. The recording can end independently of the countdown. **Stop recording** and **+1 Min** appear on the second row only while recording. Stop to review the summary and optionally add feedback or download JSON.
 
 **Use exact caption matches from my corrections** is optional. The script checks the last 200 feedback entries for a matching v5 correction of 32–200 characters, ignoring case and spacing. A prior missed ad adds 20 points. A prior false mute subtracts 20 and can confirm program content. Explicit player ad markers still win. Clear the feedback log to forget these examples.
 
