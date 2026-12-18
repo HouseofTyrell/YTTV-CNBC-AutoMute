@@ -104,3 +104,40 @@ class Nightly(unittest.TestCase):
             with self.subTest(name=name), patch.dict(self.metrics,{name:value}):
                 with self.assertRaises(ValueError):
                     nightly.accept(self.packet())
+
+    def flag_packet(self, flag):
+        iv = os.urandom(12)
+        msg = dict(id='b'*32, stamp=self.stamp, snapshot=flag)
+        return iv + AESGCM(self.key).encrypt(iv, json.dumps(msg).encode(), b'yttv-1')
+
+    def example_flag(self):
+        return dict(at=self.stamp*1000+123, kind='flag', expected='ad', reviewing=True,
+                    hold=True, player=1, override='manual', age=40, signals=[['brandDetected',4]],
+                    modes={m:dict(mute=m=='adaptive', score=74 if m=='adaptive' else 54,
+                                  threshold=60, reason='CONFIDENCE_HIGH' if m=='adaptive' else 'LOW_CONFIDENCE',
+                                  bonus=20 if m=='adaptive' else 0, lock=0, votes=0) for m in nightly.MODES})
+
+    def test_flag_report_deduplicated(self):
+        for _ in range(2):
+            nightly.accept(self.flag_packet(self.example_flag()))
+        now=dt.datetime.now()
+        end=now.replace(hour=2, minute=0, second=0, microsecond=0)
+        if end <= now:
+            end += dt.timedelta(days=1)
+        report=nightly.report(end)
+        self.assertEqual(report.count('labeled ad'),1)
+        self.assertIn('| adaptive | mute | yes | 74 / 60',report)
+        self.assertIn('| production | play | no | 54 / 60',report)
+        self.assertIn('fingerprint +20',report)
+        self.assertIn('brandDetected +4',report)
+
+    def test_reject_snapshot_text_and_unknown_modes(self):
+        for data in [dict(caption='private'),dict(signals=[['adContext','text']]),
+                     dict(signals=[['unknown',1]]),dict(modes={}),dict(age=3001)]:
+            with self.subTest(data=data), self.assertRaises(ValueError):
+                nightly.accept(self.flag_packet(self.example_flag() | data))
+
+    def test_unscored_flag(self):
+        flag=self.example_flag() | dict(age=-1, modes={}, signals=[])
+        nightly.accept(self.flag_packet(flag))
+        self.assertIn('Excluded from comparisons', ' '.join(nightly.flag_lines(flag)))
