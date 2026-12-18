@@ -26,6 +26,12 @@ The [VM service files](analysis/systemd) assume a dedicated private address on a
 
 **Reading the results** — Disagreement measures how often a candidate would change the production decision. A flag records a selected error in production, so flag agreement alone cannot measure overall ad accuracy. Compare candidates against independently labeled breaks before changing thresholds. The [v5.0 baseline](https://github.com/HouseofTyrell/YTTV-CNBC-AutoMute/tree/b47b969fc855edb0ba695e01f26d86f3c85e9f45) is available for rollback.
 
+## Updating and watching muted
+
+Update the installed script in place in the same browser profile. Its manager name deliberately retains the v5.1.0 suffix so the existing pairing and preferences stay under the same identity. Check the version field or settings header for the actual release. Reinstalling, changing profiles, disconnecting or clearing all script storage can require pairing again. The key is excluded from settings exports.
+
+Use the **script speaker** to hold mute until you click that same button again. This survives player resets and same-tab reloads. Use Start muted for new tabs. YouTube TV’s own mute control does not enable this lock. During the hold, shadow decisions and paired aggregate uploads continue while video plays. The tuning summary reports the share of snapshots predicted to be ads. The JSON also records manual hold and the underlying reason. Paused video does not generate playback samples.
+
 ## Quick start
 
 Install the script using the link above, open YouTube TV, and enable closed captions in the player. The script can hide the text while continuing to read it. It runs on YouTube TV across channels and is tuned for CNBC.
@@ -76,7 +82,7 @@ The score starts at 50. The default threshold is 65. Strong individual signals c
 - The four states are program, suspected ad, commercial and suspected return. A player ad marker takes priority over captions. An explicit break cue takes priority over a generic teaser.
 - The current caption and a window of five recent captions share one set of observation counters. Repeated polls and appended text do not add program votes. Strong return phrases can release audio immediately. The default quorum uses three distinct program lines and a 350 ms debounce.
 - Strong ad evidence can hold mute for 45 seconds. A frozen cue cannot renew that timer indefinitely. Missing captions alone cannot trigger mute before the script has seen captions. A 15-second startup grace period and 2.5-second loss gate apply. Isolated loss reaches the default threshold after about 5.8 seconds. After 15 seconds of missing or unchanged text the script stops trusting captions and lets any existing lock expire.
-- If the script muted the player it restores the original volume, including quiet levels. Fresh installations fade in over 800 ms. Set the ramp to zero for immediate return. A native unmute temporarily overrides automation for eight seconds by default.
+- If the script muted the player it restores the original volume, including quiet levels. Fresh installations fade in over 800 ms. Set the ramp to zero for immediate return. Outside the manual hold, a native unmute temporarily overrides automation for eight seconds by default.
 - A recent automatic mute can carry over for up to 30 seconds on a same-tab reload of the same URL. Start muted is independent of this protection.
 
 ## Tuning and privacy
@@ -160,4 +166,4 @@ Developed for CNBC and financial news viewers on YouTube TV. Optimized for finan
 
 ---
 
-**Current script version**: 5.1.0
+**Current script version**: 5.1.1
