@@ -2,7 +2,7 @@
 // @name         YTTV Auto-Mute (v5.1.0)
 // @namespace    http://tampermonkey.net/
 // @description  Mute YouTube TV commercial breaks using captions and player signals. Includes optional start muted and local diagnostics.
-// @version      5.1.1
+// @version      5.1.2
 // @updateURL    https://raw.githubusercontent.com/HouseofTyrell/YTTV-CNBC-AutoMute/main/youtubetv-auto-mute.user.js
 // @downloadURL  https://raw.githubusercontent.com/HouseofTyrell/YTTV-CNBC-AutoMute/main/youtubetv-auto-mute.user.js
 // @match        https://tv.youtube.com/watch/*
@@ -840,7 +840,7 @@
     dirty = false;
   }
   function emptyMetrics() {
-    const m = {watched:0, matches:0, flags:0};
+    const m = {watched:0, matches:0, flags:0, manualMs:0, corrections:0, softFlags:0, manualFlags:0};
     for (const name of modes) for (const suffix of ['Muted','Diff','Changes','Correct']) m[name+suffix]=0;
     return m;
   }
@@ -851,7 +851,7 @@
   }
   let pair = hasGM_get ? kvGet(pairKey,'') : '';
   function paired() { return !!pair && S.shadowMode; }
-  let previous, candidates, lastSample, matched, lastKeys, lastHit;
+  let previousHold = false, previous, candidates, lastSample, matched, lastKeys, lastHit;
   function resetShadow() {
     previous = null;
     candidates = modes.slice(1).map(() => ({adLockUntil:0, autoMuted:false, lastStrongProgramMs:0,
@@ -893,6 +893,7 @@
     const dt = now-lastSample;
     if (previous && dt >= 0 && dt <= Math.max(2500, S.intervalMs*2)) {
       add('watched',dt);
+      if (previousHold) add('manualMs',dt);
       for (const [i,name] of modes.entries()) {
         if (previous[i]) add(name+'Muted',dt);
         if (previous[i] !== previous[0]) add(name+'Diff',dt);
@@ -900,11 +901,14 @@
       }
     }
     lastSample = now;
+    previousHold = State.manualMuteActive;
     previous = predictions;
   }
-  function shadowFlag(text, wasMuted) {
+  function shadowFlag(text, wasMuted, soft=false) {
     if (!S.shadowMode || !previous || Date.now()-lastSample > 3000) return;
     add('flags');
+    add(soft ? 'softFlags' : 'corrections');
+    if (State.manualMuteActive) add('manualFlags');
     modes.forEach((name,i)=>{ if (previous[i] === !wasMuted) add(name+'Correct'); });
     remember(tokens(text),wasMuted ? 'program' : 'ad');
     saveLibrary();
@@ -916,6 +920,8 @@
     if (!el) return;
     el.textContent = (S.shadowMode ? 'Session' : 'Off') + ' · ' + Math.round(totals.watched/1000) +
       's observed · ' + totals.matches + ' repeat hits · ' + totals.flags + ' flags\n' +
+      'Manual hold ' + (State.manualMuteActive ? 'on' : 'off') + ' · ' +
+      Math.round(totals.manualMs/1000) + 's held · ' + totals.manualFlags + ' flags while held\n' +
       modes.map(n=>n+'   '+ Math.round(totals[n+'Muted']/1000)+'s predicted mute · '+
         Math.round(totals[n+'Diff']/1000)+'s different').join('\n') +
       '\n' + (pair ? syncMessage || 'Paired locally · pending upload' : 'Local only');
@@ -936,6 +942,9 @@
       const queue = kvGet(queueKey,[]).filter(x=>x.stamp>=now-86300);
       if (pending.watched || pending.flags || probe) {
         const id = hex(crypto.getRandomValues(new Uint8Array(16)));
+        // Snapshot at batch creation so retries retain the original state.
+        pending.manualHold = Number(State.manualMuteActive);
+        pending.playerMuted = State.videoRef ? Number(State.videoRef.muted) : -1;
         queue.push({id,stamp:now,metrics:pending});
         pending = emptyMetrics();
       }
@@ -1265,7 +1274,7 @@
       _passiveFlushTimer = null;
       if (!clearing && _passiveDirty) {
         kvSet(PASSIVE_LOG_KEY, State.passiveLog);
-        kvSet(PASSIVE_META_KEY, { sessionStart: State.passiveSessionStart, version: '5.1.1' });
+        kvSet(PASSIVE_META_KEY, { sessionStart: State.passiveSessionStart, version: '5.1.2' });
         _passiveDirty = false;
       }
     }, 10000);
@@ -1286,7 +1295,7 @@
       .filter(r => r.event === 'boundary')
       .map(r => ({ type: r.type, t: r.t, trigger: r.trigger }));
     const report = {
-      version: '5.1.1',
+      version: '5.1.2',
       format: 'passive_log',
       sessionStart: new Date(State.passiveSessionStart).toISOString(),
       savedAt: new Date().toISOString(),
@@ -1304,7 +1313,7 @@
     const pad = n => String(n).padStart(2, '0');
     const d = new Date(State.passiveSessionStart);
     const n = new Date();
-    const name = `yttp_passive_${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}-${pad(n.getHours())}${pad(n.getMinutes())}_v5.1.1.json`;
+    const name = `yttp_passive_${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}-${pad(n.getHours())}${pad(n.getMinutes())}_v5.1.2.json`;
     downloadText(name, JSON.stringify(report, null, 2));
     log('Passive log auto-saved:', name, `(${State.passiveLog.length} entries)`);
   }
@@ -1973,7 +1982,7 @@
     const {captionWindow}=detectNodes();
     const cc=(captionWindow?.textContent||'').trim();
     const wasMuted=State.autoMuted;
-    shadowFlag(cc,wasMuted);
+    shadowFlag(cc,wasMuted,true);
 
     const entry = {
       timestamp: new Date().toISOString(),
@@ -2129,7 +2138,7 @@
     const flags = State.tuningFlags;
     const mutedCount = snaps.filter(s => s.autoMuted).length;
     const report = {
-      version: '5.1.1',
+      version: '5.1.2',
       reportType: 'tuning_session',
       sessionId: 'tuning-' + new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19),
       startTime: new Date(State.tuningStartMs).toISOString(),
@@ -2349,7 +2358,7 @@
 
     panel.innerHTML = _html(`
       <div style="display:flex;align-items:center;gap:8px;padding:10px 12px;border-bottom:1px solid #333;">
-        <div style="font-weight:600;font-size:14px;">YTTV Auto-Mute v5.1.1 — Settings</div>
+        <div style="font-weight:600;font-size:14px;">YTTV Auto-Mute v5.1.2 — Settings</div>
         <div style="margin-left:auto;display:flex;gap:8px;">
           <button id="yttp-save" style="${btnS}">Save & Apply</button>
           <button id="yttp-close" style="${btnS};background:#444">Close</button>
@@ -2489,7 +2498,7 @@
       State.passiveSessionStart = Date.now();
       State.passiveLog = [];
     }
-    passiveEvent('session_start', { version: '5.1.1', url: location.href });
+    passiveEvent('session_start', { version: '5.1.2', url: location.href });
     schedulePassiveFlush();
   }
   startPassiveSaveTimer();
@@ -2506,9 +2515,9 @@
     if (S.passiveLogging) {
       passiveEvent('session_end');
       kvSet(PASSIVE_LOG_KEY, State.passiveLog);
-      kvSet(PASSIVE_META_KEY, { sessionStart: State.passiveSessionStart, version: '5.1.1' });
+      kvSet(PASSIVE_META_KEY, { sessionStart: State.passiveSessionStart, version: '5.1.2' });
       passiveAutoSave();
     }
   });
-  log('Booted v5.1.1',{signals:SignalCollector.signals.length,phraseCategories:Object.keys(PhraseIndex.lists).length,confidenceThreshold:S.confidenceThreshold,hideCaptions:S.hideCaptions,confidenceMeter:S.showConfidenceMeter,hudSlider:S.showHudSlider});
+  log('Booted v5.1.2',{signals:SignalCollector.signals.length,phraseCategories:Object.keys(PhraseIndex.lists).length,confidenceThreshold:S.confidenceThreshold,hideCaptions:S.hideCaptions,confidenceMeter:S.showConfidenceMeter,hudSlider:S.showHudSlider});
 })();
