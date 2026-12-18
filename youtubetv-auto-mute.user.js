@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         YTTV Auto-Mute (v4.5.2: CaptionGapReturn)
+// @name         YTTV Auto-Mute (v5.0.0)
 // @namespace    http://tampermonkey.net/
-// @description  Auto-mute ads on YouTube TV using signal-aggregation confidence scoring. 18 weighted signals (ad + program leaning) feed a 0-100 confidence meter — no single signal triggers a mute. Guest intro detection, imperative voice analysis, brand suppression, PhraseIndex with compiled regex, HUD with signal breakdown.
-// @version      4.5.2
+// @description  Mute YouTube TV commercial breaks using captions and player signals. Includes optional start muted and local diagnostics.
+// @version      5.0.0
 // @updateURL    https://raw.githubusercontent.com/HouseofTyrell/YTTV-CNBC-AutoMute/main/youtubetv-auto-mute.user.js
 // @downloadURL  https://raw.githubusercontent.com/HouseofTyrell/YTTV-CNBC-AutoMute/main/youtubetv-auto-mute.user.js
 // @match        https://tv.youtube.com/watch/*
@@ -78,7 +78,7 @@
     if (_logFlushTimer) return;
     _logFlushTimer = setTimeout(() => {
       _logFlushTimer = null;
-      if (_logDirty) { kvSet(CAPLOG_KEY, window._captions_log); _logDirty = false; }
+      if (!clearing && _logDirty) { kvSet(CAPLOG_KEY, window._captions_log); _logDirty = false; }
     }, 5000);
   }
 
@@ -86,16 +86,19 @@
   const DEFAULTS={
     useTrueMute:true,
     intervalMs:150,
-    debug:true,
+    debug:false,
+    startMuted:false,
+    learnCorrections:false,
+    keepCaptions:false,
 
     // Review / tuning
-    showTuningUI:true,
+    showTuningUI:false,
 
     // Caption visibility
     hideCaptions:true,
 
     // HUD
-    showHUD:true,
+    showHUD:false,
     hudAutoOnMute:true,
     hudAutoDelayMs:1000,
     hudFadeMs:250,
@@ -124,13 +127,13 @@
     manualOverrideMs:8000,
 
     captionWindowSize:5,     // Number of recent caption lines to keep
-    volumeRampMs:3000,       // Volume ramp duration on unmute (0 = instant)
+    volumeRampMs:800,       // Volume ramp duration on unmute (0 = instant)
     tuningDurationMs:300000, // Tuning session length (5 min default)
 
     captionLogLimit:8000,
 
     // Passive logging
-    passiveLogging:true,
+    passiveLogging:false,
     passiveLogIntervalMs:5000,
     passiveSaveIntervalMs:900000, // 15 min
     passiveLogCapacity:2500,
@@ -276,11 +279,18 @@
     ],
   };
 
-  const SETTINGS_KEY='yttp_settings_v4_5_0';
-  const MUTE_PERSIST_KEY='yttp_mute_persist';
-  const loadSettings=()=>({...DEFAULTS,...(kvGet(SETTINGS_KEY,{}) )});
-  const saveSettings=(s)=>kvSet(SETTINGS_KEY,s);
-  let S=loadSettings();
+  const SETTINGS_KEY='yttp_settings_v5';
+  const MUTE_PERSIST_KEY='yttp_mute_persist_v5';
+  const saveSettings=s=>kvSet(SETTINGS_KEY,s);
+  let clearing = false;
+  const saved = kvGet(SETTINGS_KEY,null);
+  const legacy = saved ? null : kvGet('yttp_settings_v4_5_0',null);
+  let S = {...DEFAULTS, ...(saved || legacy)};
+  if (legacy) {
+    // The old toolbar, console logs and periodic exports were on by default.
+    S.showTuningUI = S.debug = S.passiveLogging = false;
+    saveSettings(S);
+  }
 
   /* ---------- WEIGHT CONSTANTS ---------- */
   const WEIGHT = Object.freeze({
@@ -359,7 +369,7 @@
     tuningEndMs: 0,
     tuningSnapshots: [],
     tuningFlags: [],
-    tuningLogStartIdx: 0,
+    tuningCaptions: [],
     // Passive logging
     passiveLog: [],
     passiveSessionStart: 0,
@@ -374,7 +384,10 @@
         this.lastCaptionLine = '';
         this.videoRef = null;
       }
-      this.lastCcSeenMs = Date.now();
+      this.lastCcSeenMs = this.lastTickMs = this.captionReturnBoostUntil = 0;
+      this.lastChange = Date.now();
+      this.autoMuted = false;
+      this.phase = 'program';
       this.lastProgramGoodMs = 0;
       this.lastStrongProgramMs = 0;
       this.adLockUntil = 0;
@@ -612,16 +625,14 @@
   });
 
   SignalCollector.register('captionLoss', (text, env) => {
-    if (env.captionsExist) { State.noCcConsec = 0; return null; }
-    if (Date.now() < State.bootGraceUntil) return null; // Suppress during boot/tab-wake grace period
-    State.noCcConsec++;
+    if (env.captionsExist || env.unavailable || Date.now() < State.bootGraceUntil) return null;
     if (env.noCcMs < S.muteOnNoCCDelayMs || State.noCcConsec < S.noCcHitsToMute) return null;
     const w = Math.min(WEIGHT.CAPTION_LOSS_MAX, Math.round(env.noCcMs / 400));
     return { weight: w, label: 'Caption loss', match: `noCcMs=${env.noCcMs}` };
   });
 
   // Caption gap return — boosts confidence when captions reappear after a 1s+ gap.
-  // Fills the dead zone before captionLoss fires (2.5s gate), cutting mute latency by ~1-1.5s.
+  // Require supporting evidence before muting on a brief gap.
   SignalCollector.register('captionGapReturn', (text, env) => {
     if (!text) return null;
     const now = Date.now();
@@ -631,8 +642,7 @@
   });
 
   SignalCollector.register('captionBottomed', (text, env) => {
-    if (!env.captionsBottomed) { State.bottomConsec = 0; return null; }
-    State.bottomConsec++;
+    if (!env.captionsBottomed) return null;
     return State.bottomConsec >= 2 ? { weight: WEIGHT.CAPTION_BOTTOMED, label: 'Bottom captions', match: null } : null;
   });
 
@@ -707,158 +717,76 @@
   }
 
   /* ---------- DECISION ENGINE ---------- */
-  function decide(confidence, signalResults) {
+  function decide(confidence, signals, fresh, newLine, unavailable) {
     const t = Date.now();
-
-    if (!State.enabled) return { shouldMute: false, reason: 'DISABLED' };
-    if (t < State.manualOverrideUntil) return { shouldMute: false, reason: 'MANUAL_OVERRIDE' };
-
-    const meetsThreshold = confidence >= S.confidenceThreshold;
-    const hasReturnFromBreak = signalResults.some(s => s.source === 'returnFromBreak');
-    const hasProgramAllow = signalResults.some(s => s.source === 'programAllow');
-
-    if (hasReturnFromBreak) {
+    const has = name => signals.some(s => s.source === name);
+    const finish = (shouldMute, reason, phase) => {
+      State.phase = phase;
+      State.autoMuted = shouldMute;
+      return {shouldMute, reason, phase};
+    };
+    function clearVotes() {
+      State.programVotes = State.programQuorumCount = State.lastProgramGoodMs = 0;
+    }
+    function program() {
       State.adLockUntil = 0;
-      State.programVotes = S.programVotesNeeded;
-      State.programQuorumCount = S.programQuorumLines;
-      if (State.manualMuteActive) return { shouldMute: true, reason: 'MANUAL_MUTE', virtualReason: 'PROGRAM_CONFIRMED' };
-      return { shouldMute: false, reason: 'PROGRAM_CONFIRMED' };
+      State.lastStrongProgramMs = t;
+      clearVotes();
+      return finish(false, 'PROGRAM_CONFIRMED', 'program');
     }
-    // Expanded programAllow suppression — prevents false unmute on ads with market terms
-    let programAllowSuppressed = false;
-    if (hasProgramAllow) {
-      const hasBrand = signalResults.some(s => s.source === 'brandDetected');
-      const hasBottomOrTestimonial = signalResults.some(s => s.source === 'captionBottomed' || s.source === 'testimonialAd');
-      const hasCorroboration = signalResults.some(s => s.source === 'speakerMarker' || s.source === 'anchorName');
-      const postCaptionLoss = State.lastCaptionLossEndMs > 0 && (t - State.lastCaptionLossEndMs < 30000);
-      const suppress = hasBrand || hasBottomOrTestimonial || (postCaptionLoss && !hasCorroboration);
-
-      if (!suppress) {
-        State.adLockUntil = 0;
-        State.programVotes = S.programVotesNeeded;
-        State.programQuorumCount = S.programQuorumLines;
-        if (State.manualMuteActive) return { shouldMute: true, reason: 'MANUAL_MUTE', virtualReason: 'PROGRAM_CONFIRMED' };
-        return { shouldMute: false, reason: 'PROGRAM_CONFIRMED' };
+    if (has('domAdShowing')) {
+      clearVotes();
+      State.adLockUntil = t + S.minAdLockMs;
+      return finish(true, 'PLAYER_AD', 'commercial');
+    }
+    if (unavailable) {
+      if (State.autoMuted && t < State.adLockUntil) return finish(true, 'AD_LOCK', 'commercial');
+      clearVotes();
+      return finish(false, 'CC_UNAVAILABLE', 'program');
+    }
+    if (has('returnFromBreak') && !has('breakCue')) return program();
+    const explicit = has('breakCue') || has('hardPhrase');
+    const anchor = has('anchorName') || has('speakerMarker');
+    const allow = !has('correction') && has('programAllow') && !explicit && !has('brandDetected') &&
+      !has('testimonialAd') && !has('captionBottomed') &&
+      (!State.lastCaptionLossEndMs || t - State.lastCaptionLossEndMs >= 30000 || anchor);
+    if (allow) return program();
+    if (!explicit && signals.some(s => s.source === 'correction' && s.weight < 0)) return program();
+    const high = confidence >= S.confidenceThreshold;
+    const loss = has('captionLoss');
+    const lock = t < State.adLockUntil;
+    const strong = signals.some(s => s.weight <= -12 && s.source !== 'programAllow');
+    if (fresh && !explicit && !high && lock && anchor &&
+        !has('ctaDetected') && !has('adContext') && !has('brandDetected')) return program();
+    if (high && (fresh || loss || has('captionGapReturn') || has('captionBottomed'))) {
+      clearVotes();
+      if ((fresh && (explicit || confidence >= 82)) || (loss && !State.autoMuted)) {
+        State.adLockUntil = t + S.minAdLockMs;
+      } else if (fresh && lock && ['ctaDetected','adContext','brandDetected','urlOrPhone'].some(has)) {
+        State.adLockUntil = Math.max(State.adLockUntil, t + Math.min(15000, S.minAdLockMs));
       }
-      programAllowSuppressed = true;
-      const reason = hasBrand ? 'brand' : hasBottomOrTestimonial ? 'bottom/testimonial' : 'post-captionLoss';
-      signalResults.push({ source: 'programAllowSuppressed', weight: 0, label: 'programAllow suppressed: ' + reason, match: null });
+      return finish(true, 'CONFIDENCE_HIGH', 'commercial');
     }
-
-    if (meetsThreshold && confidence >= 82) {
-      State.adLockUntil = Math.max(State.adLockUntil, t + S.minAdLockMs);
-      State.programVotes = 0;
-      State.programQuorumCount = 0;
-      State.lastProgramGoodMs = 0;
-    }
-
-    // Sustained captionLoss sets adLock — captionLoss IS an ad break indicator
-    const hasSustainedCaptionLoss = signalResults.some(s => s.source === 'captionLoss' && s.weight >= 15);
-    if (hasSustainedCaptionLoss) {
-      State.adLockUntil = Math.max(State.adLockUntil, t + S.minAdLockMs);
-    }
-
-    // Soft adLock renewal: if lock is active and any ad signal fires, extend by 15s.
-    // Bridges gaps where ad signals are intermittent (e.g. testimonial ads with sparse cues).
-    if (t < State.adLockUntil) {
-      const hasAdSignal = signalResults.some(s =>
-        (s.source === 'adContext' || s.source === 'ctaDetected' || s.source === 'brandDetected' || s.source === 'urlOrPhone') && s.weight > 0
-      );
-      if (hasAdSignal) {
-        State.adLockUntil = Math.max(State.adLockUntil, t + 15000);
-      }
-    }
-
-    let lockActive = t < State.adLockUntil;
-
-    // Strong program signal breaks adLock — speakerMarker/anchorName/caseShift(program)
-    // are reliable program-only indicators; if confidence is below threshold, release the lock
-    if (lockActive && !meetsThreshold) {
-      const programBreak = signalResults.some(s =>
-        s.source === 'speakerMarker' ||
-        s.source === 'anchorName' ||
-        (s.source === 'caseShift' && s.weight < 0)
-      );
-      if (programBreak) {
-        State.adLockUntil = 0;
-        State.programVotes = S.programVotesNeeded;
-        State.programQuorumCount = S.programQuorumLines;
-        lockActive = false;
-        if (State.manualMuteActive) return { shouldMute: true, reason: 'MANUAL_MUTE', virtualReason: 'PROGRAM_CONFIRMED' };
-        return { shouldMute: false, reason: 'PROGRAM_CONFIRMED' };
-      }
-    }
-
-    // Strong program signal: anchor, allow, segment, guest intro (not conversational at -8)
-    // Exclude suppressed programAllow from counting as strong program signal
-    const strongProgramSignal = signalResults.some(s => s.weight <= -12 && !(programAllowSuppressed && s.source === 'programAllow'));
-    if (strongProgramSignal) State.lastStrongProgramMs = t;
-
-    // Quorum decay on staleness — if no strong program signal in 20s, erode quorum
-    if (State.lastStrongProgramMs && (t - State.lastStrongProgramMs > 20000)) {
-      State.programQuorumCount = Math.max(0, State.programQuorumCount - 1);
-      State.programVotes = Math.max(0, State.programVotes - 1);
-    }
-
-    // Quorum decay on ad-like signals — erode quorum when ad signals appear
-    // (catches back-to-back ad breaks where quorum carries over from prior program)
-    // Threshold 15 so mild signals (imperativeVoice+shortPunchy=14) don't erode quorum
-    const adSignalWeight = signalResults.filter(s => s.weight > 0).reduce((sum, s) => sum + s.weight, 0);
-    if (adSignalWeight >= 15) {
-      State.programQuorumCount = Math.max(0, State.programQuorumCount - 1);
-      State.programVotes = Math.max(0, State.programVotes - 1);
-    }
-
-    // Caption loss resets stale quorum
-    const hasCaptionLoss = signalResults.some(s => s.source === 'captionLoss');
-    if (hasCaptionLoss) {
-      State.programQuorumCount = 0;
-      State.programVotes = 0;
-      State.lastProgramGoodMs = 0;
-    }
-
-    if (strongProgramSignal && !lockActive) {
+    if (loss || t - State.lastStrongProgramMs > 15000) clearVotes();
+    if (newLine && strong && !explicit && !high) {
+      State.lastStrongProgramMs = t;
+      State.lastProgramGoodMs ||= t;
       State.programVotes = Math.min(S.programVotesNeeded, State.programVotes + 1);
       State.programQuorumCount = Math.min(S.programQuorumLines, State.programQuorumCount + 1);
-      if (!State.lastProgramGoodMs) State.lastProgramGoodMs = t;
-    } else if (meetsThreshold) {
-      State.programQuorumCount = 0;
-      State.programVotes = 0;
-      State.lastProgramGoodMs = 0;
+    } else if (newLine) clearVotes();
+    if (State.programVotes >= S.programVotesNeeded && State.programQuorumCount >= S.programQuorumLines &&
+        t - State.lastProgramGoodMs >= S.unmuteDebounceMs) {
+      State.adLockUntil = 0;
+      return finish(false, 'PROGRAM_QUORUM_MET', 'program');
     }
-
-    // Manual mute: state machine has fully updated above, now override the output.
-    // Log the "virtual" reason so passive logs capture what would have happened.
-    if (State.manualMuteActive) {
-      let virtualReason = 'LOW_CONFIDENCE';
-      if (lockActive && meetsThreshold) virtualReason = 'AD_LOCK';
-      else if (lockActive) virtualReason = 'AD_LOCK_FADING';
-      else if (meetsThreshold) virtualReason = 'CONFIDENCE_HIGH';
-      else {
-        const votesOK = State.programVotes >= S.programVotesNeeded;
-        const quorumOK = State.programQuorumCount >= S.programQuorumLines;
-        const timeOK = State.lastProgramGoodMs && (t - State.lastProgramGoodMs >= S.unmuteDebounceMs);
-        const quorumFresh = State.lastStrongProgramMs && (t - State.lastStrongProgramMs < 15000);
-        if (votesOK && quorumOK && timeOK && quorumFresh) virtualReason = 'PROGRAM_QUORUM_MET';
-        else if (confidence >= S.confidenceThreshold - 10) virtualReason = 'BUILDING_QUORUM';
-      }
-      return { shouldMute: true, reason: 'MANUAL_MUTE', virtualReason };
+    if (State.autoMuted && (lock || high || (State.programQuorumCount && strong) ||
+        (confidence > WEIGHT.BASE && confidence >= S.confidenceThreshold - 10))) {
+      return finish(true, lock ? 'AD_LOCK' : 'CHECKING_RETURN', strong ? 'suspected return' : 'commercial');
     }
-
-    if (lockActive && meetsThreshold) return { shouldMute: true, reason: 'AD_LOCK' };
-    if (lockActive) return { shouldMute: State.lastMuteState === true, reason: 'AD_LOCK_FADING' };
-
-    if (meetsThreshold) return { shouldMute: true, reason: 'CONFIDENCE_HIGH' };
-
-    const votesOK = State.programVotes >= S.programVotesNeeded;
-    const quorumOK = State.programQuorumCount >= S.programQuorumLines;
-    const timeOK = State.lastProgramGoodMs && (t - State.lastProgramGoodMs >= S.unmuteDebounceMs);
-    const quorumFresh = State.lastStrongProgramMs && (t - State.lastStrongProgramMs < 15000);
-    if (votesOK && quorumOK && timeOK && quorumFresh) return { shouldMute: false, reason: 'PROGRAM_QUORUM_MET' };
-
-    if (confidence < S.confidenceThreshold - 10) return { shouldMute: false, reason: 'LOW_CONFIDENCE' };
-    return { shouldMute: State.lastMuteState === true, reason: 'BUILDING_QUORUM' };
+    return finish(false, high || confidence >= S.confidenceThreshold - 10 ? 'CHECKING_AD' : 'LOW_CONFIDENCE',
+      high || confidence >= S.confidenceThreshold - 10 ? 'suspected ad' : 'program');
   }
+
 
   /* ---------- HUD ---------- */
   function ensureHUD(){
@@ -1018,20 +946,22 @@
     ].join(';');
     btn.addEventListener('click',()=>{
       State.manualMuteActive = !State.manualMuteActive;
-      btn.textContent = State.manualMuteActive ? '🔇' : '🔊';
-      btn.style.background = State.manualMuteActive ? '#8b0000' : '#444';
-      btn.title = State.manualMuteActive ? 'Manual Mute Active (Click to Unmute)' : 'Manual Mute Toggle';
+      State.manualOverrideUntil = 0;
+      syncManualButton();
       if (S.passiveLogging) { passiveEvent(State.manualMuteActive ? 'manual_mute_on' : 'manual_mute_off'); schedulePassiveFlush(); }
       log(`Manual mute ${State.manualMuteActive?'ENABLED':'DISABLED'}`);
       scheduleImmediateCheck();
     });
     document.documentElement.appendChild(btn);
     NS.muteBtn=btn;
+    syncManualButton();
   }
 
   /* ---------- LOG ---------- */
   function pushCaption(text){
     const entry=`[${nowStr()}] ${text}`;
+    if (State.tuningActive) State.tuningCaptions.push(entry);
+    if (!S.keepCaptions) return;
     window._captions_log.push(entry);
     if(window._captions_log.length>S.captionLogLimit*1.25)window._captions_log=window._captions_log.slice(-S.captionLogLimit);
     scheduleLogFlush();
@@ -1048,11 +978,14 @@
       p.pv!==undefined?`programVotes=${p.pv}`:null,
       p.quorum!==undefined?`programQuorum=${p.quorum}`:null
     ].filter(Boolean).join(' | ');
+    if (State.tuningActive) State.tuningCaptions.push(line);
+    if (!S.keepCaptions) return;
     window._captions_log.push(line);
     if(window._captions_log.length>S.captionLogLimit*1.25)window._captions_log=window._captions_log.slice(-S.captionLogLimit);
     scheduleLogFlush();
   }
   function downloadCaptionsNow(){
+    if (!window._captions_log.length) return alert('No saved captions. Enable caption history under Tuning.');
     const pad=n=>String(n).padStart(2,'0'),d=new Date();
     const name=`youtubetv_captions_${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}.txt`;
     downloadText(name,window._captions_log.join('\n')||'(no captions logged yet)');
@@ -1081,7 +1014,7 @@
   function passiveSnapshot(confidence, decision, signals, ccText) {
     const rec = {
       conf: confidence,
-      muted: decision.shouldMute,
+      muted: decision.shouldMute, autoMuted: State.autoMuted, phase: State.phase,
       reason: decision.reason,
       signals: signals.map(s => ({ s: s.source, w: s.weight, m: s.match || undefined })),
       caption: truncate(ccText, 200),
@@ -1098,7 +1031,7 @@
     const rec = {
       event: type,
       conf: confidence,
-      muted: decision.shouldMute,
+      muted: decision.shouldMute, autoMuted: State.autoMuted, phase: State.phase,
       reason: decision.reason,
       signals: signals.map(s => ({ s: s.source, w: s.weight, m: s.match || undefined })),
       caption: truncate(ccText, 200),
@@ -1121,61 +1054,30 @@
     if (_passiveFlushTimer) return;
     _passiveFlushTimer = setTimeout(() => {
       _passiveFlushTimer = null;
-      if (_passiveDirty) {
+      if (!clearing && _passiveDirty) {
         kvSet(PASSIVE_LOG_KEY, State.passiveLog);
-        kvSet(PASSIVE_META_KEY, { sessionStart: State.passiveSessionStart, version: '4.5.2' });
+        kvSet(PASSIVE_META_KEY, { sessionStart: State.passiveSessionStart, version: '5.0.0' });
         _passiveDirty = false;
       }
     }, 10000);
   }
 
-  function passiveBoundaryCheck(confidence, decision, signals) {
+  function passiveBoundaryCheck(confidence, decision) {
     if (!S.passiveLogging) return;
-    const t = Date.now();
-    const prev = State.passiveBoundaryState;
-    let next = prev;
-    let trigger = null;
-
-    if (prev === 'program') {
-      if (decision.reason === 'CONFIDENCE_HIGH' && confidence >= S.confidenceThreshold) {
-        next = 'ad'; trigger = 'confidence_crossed';
-      } else if (decision.reason === 'AD_LOCK') {
-        next = 'ad'; trigger = 'ad_lock_engaged';
-      } else if (signals.some(s => s.source === 'domAdShowing')) {
-        next = 'ad'; trigger = 'dom_ad_showing';
-      } else if (signals.some(s => s.source === 'captionLoss' && s.weight >= 15)) {
-        next = 'ad'; trigger = 'caption_loss';
-      }
-    } else {
-      if (decision.reason === 'PROGRAM_CONFIRMED') {
-        next = 'program'; trigger = 'program_confirmed';
-      } else if (decision.reason === 'PROGRAM_QUORUM_MET') {
-        next = 'program'; trigger = 'program_quorum_met';
-      } else if (signals.some(s => s.source === 'caseShift' && s.weight < 0)) {
-        next = 'program'; trigger = 'case_shift_program';
-      }
-    }
-
-    if (next !== prev) {
-      if (t - State.passiveBoundaryLastChangeMs < 15000) return;
-      State.passiveBoundaryState = next;
-      State.passiveBoundaryLastChangeMs = t;
-      passiveLogPush({
-        event: 'boundary',
-        type: next === 'ad' ? 'ad_start' : 'ad_end',
-        trigger,
-        conf: confidence,
-      });
-    }
+    const next = decision.shouldMute ? 'ad' : 'program';
+    if (State.passiveBoundaryState === next) return;
+    State.passiveBoundaryState = next;
+    passiveLogPush({event:'boundary', type:decision.shouldMute ? 'ad_start' : 'ad_end',
+      trigger:decision.reason, conf:confidence});
   }
 
   function passiveAutoSave() {
-    if (!S.passiveLogging || State.passiveLog.length === 0) return;
+    if (State.passiveLog.length === 0) return;
     const boundaries = State.passiveLog
       .filter(r => r.event === 'boundary')
       .map(r => ({ type: r.type, t: r.t, trigger: r.trigger }));
     const report = {
-      version: '4.5.2',
+      version: '5.0.0',
       format: 'passive_log',
       sessionStart: new Date(State.passiveSessionStart).toISOString(),
       savedAt: new Date().toISOString(),
@@ -1193,7 +1095,7 @@
     const pad = n => String(n).padStart(2, '0');
     const d = new Date(State.passiveSessionStart);
     const n = new Date();
-    const name = `yttp_passive_${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}-${pad(n.getHours())}${pad(n.getMinutes())}_v4.5.2.json`;
+    const name = `yttp_passive_${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}-${pad(n.getHours())}${pad(n.getMinutes())}_v5.0.0.json`;
     downloadText(name, JSON.stringify(report, null, 2));
     log('Passive log auto-saved:', name, `(${State.passiveLog.length} entries)`);
   }
@@ -1212,55 +1114,95 @@
   }
 
   /* ---------- VOLUME RAMP ---------- */
-  let _rampTimer = null;
-  let _rampTargetVolume = 1.0;
-
-  function applyMute(video, shouldMute) {
-    if (!video) return;
-
-    if (shouldMute) {
-      // Cancel any active ramp when muting
-      if (_rampTimer) { cancelAnimationFrame(_rampTimer); _rampTimer = null; }
-      if (S.useTrueMute) { video.muted = true; }
-      else { video.volume = 0.01; }
-      return;
-    }
-
-    // Already unmuted — let any active ramp continue, don't restart
-    if (_rampTimer) return;
-    if (!video.muted && video.volume > 0.1) return;
-
-    // Unmute with optional ramp
-    if (S.volumeRampMs <= 0 || !S.useTrueMute) {
-      if (S.useTrueMute) video.muted = false;
-      else video.volume = Math.max(_rampTargetVolume, 0.5);
-      return;
-    }
-
-    // Ramp: set volume to 0 BEFORE unmuting to prevent pop
-    video.volume = 0;
-    video.muted = false;
-    const startTime = performance.now();
-    const startVol = 0;
-    const endVol = _rampTargetVolume || 1.0;
-    const duration = S.volumeRampMs;
-
-    function step(now) {
-      const elapsed = now - startTime;
-      if (elapsed >= duration) {
-        video.volume = endVol;
-        _rampTimer = null;
-        return;
-      }
-      const progress = elapsed / duration;
-      // ease-in quadratic: starts slow, accelerates
-      video.volume = startVol + (endVol - startVol) * (progress * progress);
-      _rampTimer = requestAnimationFrame(step);
-    }
-    _rampTimer = requestAnimationFrame(step);
+  // Only restore properties that this instance changed on this player.
+  let audio = null;
+  function syncManualButton() {
+    const btn = NS.muteBtn;
+    if (!btn) return;
+    btn.textContent = State.manualMuteActive ? '🔇' : '🔊';
+    btn.title = State.manualMuteActive ? 'Resume automatic audio' : 'Mute until released';
+    btn.setAttribute('aria-pressed', String(State.manualMuteActive));
+    btn.style.background = State.manualMuteActive ? '#8b0000' : '#444';
   }
 
-  /* ---------- MUTE/UNMUTE ---------- */
+  function reconcileAudio() {
+    if (!audio) return;
+    const a = audio, v = a.video;
+    const changedVolume = v.volume !== a.expected;
+    if (!changedVolume && v.muted === a.expectedMute) return;
+    // Native controls and other player changes take priority over a pending fade.
+    if (a.frame) {
+      cancelAnimationFrame(a.frame);
+      audio = null;
+      if (!changedVolume) v.volume = a.volume;
+    } else if (a.hard && v.muted) {
+      a.expected = a.volume = v.volume;
+      return;
+    } else {
+      audio = null;
+      if (!a.hard && !changedVolume) v.volume = a.volume;
+    }
+    if (!v.muted) {
+      State.manualMuteActive = false;
+      syncManualButton();
+      State.manualOverrideUntil = Date.now() + S.manualOverrideMs;
+    }
+  }
+
+  function releaseAudio(fade = false) {
+    reconcileAudio();
+    if (!audio) return;
+    const a = audio, v = a.video;
+    if (a.frame && fade) return;
+    if (a.frame) cancelAnimationFrame(a.frame);
+    if (!fade || !S.volumeRampMs || !a.hard || !a.volume || document.hidden) {
+      audio = null;
+      if (!a.hard || a.frame) v.volume = a.volume;
+      if (a.hard) v.muted = false;
+      return;
+    }
+    const start = performance.now(), duration = S.volumeRampMs;
+    v.volume = a.expected = 0;
+    v.muted = a.expectedMute = false;
+    function step(now) {
+      reconcileAudio();
+      if (audio !== a) return;
+      const ratio = Math.min(1, Math.max(0, (now - start) / duration));
+      v.volume = a.expected = a.volume * ratio * ratio;
+      a.expected = v.volume;
+      if (ratio < 1) a.frame = requestAnimationFrame(step);
+      else audio = null;
+    }
+    a.frame = requestAnimationFrame(step);
+  }
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden && audio?.frame) releaseAudio();
+  });
+
+  function applyMute(video, shouldMute) {
+    reconcileAudio();
+    if (audio && audio.video !== video) releaseAudio();
+    if (!shouldMute) return releaseAudio(State.enabled);
+    if (Date.now() < State.manualOverrideUntil && !State.manualMuteActive) return;
+    const hard = S.useTrueMute || State.manualMuteActive;
+    if (audio?.frame) {
+      audio.expectedMute = true;
+      video.muted = true;
+      audio.expected = audio.volume;
+      cancelAnimationFrame(audio.frame);
+      video.volume = audio.volume;
+      audio.frame = 0;
+      audio.expectedMute = true;
+      audio.expected = video.volume;
+    }
+    if (audio && audio.hard !== hard) releaseAudio();
+    if (audio || video.muted || (!hard && video.volume <= 0.01)) return;
+    audio = { video, hard, volume: video.volume, expected: video.volume, expectedMute: hard };
+    if (hard) video.muted = true;
+    else video.volume = audio.expected = 0.01;
+  }
+
+
   function setMuted(video,shouldMute,info){
     if(!video)return;
 
@@ -1272,11 +1214,8 @@
 
     const changed=(State.lastMuteState!==shouldMute);
 
-    // Save volume before muting for ramp target — only from steady state, not mid-ramp
-    if (shouldMute && !State.lastMuteState && !_rampTimer && video.volume > 0.1) {
-      _rampTargetVolume = video.volume;
-    }
-    // Set lastMuteState BEFORE applyMute so volumechange watchdog sees correct intent
+
+    // Track the requested state separately from native mute.
     State.lastMuteState=shouldMute;
     applyMute(video, shouldMute);
 
@@ -1300,7 +1239,7 @@
       if(S.hudAutoOnMute) scheduleHudVisibility(shouldMute);
       else if(S.showHUD) hudFadeTo(true);
     }
-    if(changed) kvSet(MUTE_PERSIST_KEY, { muted: shouldMute, t: Date.now() });
+
 
     let statusPrefix = State.manualMuteActive ? '[MANUAL MUTE] ' : (State.enabled?'':'[PAUSED] ');
     if (State.tuningActive) {
@@ -1330,8 +1269,9 @@
       return { video: _cachedVideo, captionWindow: _cachedCaptionWindow };
     }
     const video = document.querySelector('video.html5-main-video') || document.querySelector('video');
-    const captionWindow = document.querySelector('div.caption-window') ||
-      document.querySelector('.ytp-caption-window-container') || document.querySelector('.ytp-caption-window');
+    const root = video?.closest('.html5-video-player') || document;
+    const captionWindow = root.querySelector('div.caption-window') ||
+      root.querySelector('.ytp-caption-window-container') || root.querySelector('.ytp-caption-window');
     _cachedVideo = video;
     _cachedCaptionWindow = captionWindow;
     // Only cache when both nodes found; retry faster when missing
@@ -1340,70 +1280,72 @@
   }
   /* ---------- VIDEO WATCHDOG ---------- */
   // Detect external unmutes (DAI, YTTV JS) and re-assert mute during adLock
-  function attachVideoWatchdog(video) {
-    if (!video) return;
-    // volumechange listener — fires when video.volume or video.muted changes externally
-    video.addEventListener('volumechange', () => {
-      if (State.lastMuteState === true && Date.now() < State.adLockUntil) {
-        if (!video.muted || video.volume > 0.02) {
-          if (S.useTrueMute) video.muted = true;
-          else video.volume = 0.01;
-          if (S.passiveLogging) passiveEvent('volume_breach', {
-            vol: Math.round(video.volume * 100) / 100,
-            vmuted: video.muted,
-            lockLeft: Math.ceil((State.adLockUntil - Date.now()) / 1000)
-          });
-        }
+  const captionStyle = document.createElement('style');
+  captionStyle.textContent = '.yttp-hidden-cc { opacity:0!important; visibility:hidden!important; pointer-events:none!important }';
+  document.documentElement.appendChild(captionStyle);
+  let observedCaption = null, restorePending = true;
+  function bindPlayer(video, captionWindow) {
+    if (observedCaption !== captionWindow) {
+      observedCaption?.classList.remove('yttp-hidden-cc');
+      NS.ccObserver?.disconnect();
+      observedCaption = captionWindow;
+      State.lastCaptionVisibility = null;
+      if (captionWindow) {
+        NS.ccObserver = new MutationObserver(scheduleImmediateCheck);
+        NS.ccObserver.observe(captionWindow, {subtree:true,childList:true,characterData:true});
       }
-    });
-    // MutationObserver — detect DAI video element swaps
-    if (NS.videoObserver) { try { NS.videoObserver.disconnect(); } catch {} }
-    if (video.parentNode) {
-      NS.videoObserver = new MutationObserver((mutations) => {
-        for (const mut of mutations) {
-          for (const node of mut.addedNodes) {
-            if (node.nodeName === 'VIDEO') {
-              _cachedVideo = null;
-              _cacheValidUntil = 0;
-              if (State.lastMuteState === true || Date.now() < State.adLockUntil) {
-                if (S.useTrueMute) node.muted = true;
-                else node.volume = 0.01;
-              }
-              log('New <video> element detected — re-checking');
-              attachVideoWatchdog(node);
-              scheduleImmediateCheck();
-              return;
-            }
-          }
+    }
+    if (video === State.videoRef) return;
+    State.videoRef?.removeEventListener('volumechange', reconcileAudio);
+    if (audio?.video !== video) releaseAudio();
+    State.videoRef = video;
+    if (!video) return;
+    video.addEventListener('volumechange', reconcileAudio);
+    if (restorePending) {
+      restorePending = false;
+      try {
+        const prior = JSON.parse(sessionStorage.getItem(MUTE_PERSIST_KEY));
+        sessionStorage.removeItem(MUTE_PERSIST_KEY);
+        if (prior?.url === location.href && Date.now() - prior.t < 300000) {
+          State.adLockUntil = Date.now() + Math.min(30000, S.minAdLockMs);
+          State.autoMuted = true;
         }
-      });
-      NS.videoObserver.observe(video.parentNode, { childList: true });
+      } catch {}
+    }
+    if (State.manualMuteActive || (State.enabled && State.autoMuted)) applyMute(video, true);
+  }
+  function onPlaybackStart(event) {
+    if (event.target.nodeName === 'VIDEO') {
+      _cacheValidUntil = 0;
+      tick();
     }
   }
+  document.addEventListener('play', onPlaybackStart, true);
+  document.addEventListener('playing', onPlaybackStart, true);
 
   function scheduleImmediateCheck(){
-    if(!S.fastRecheckRAF) return tick();
+    if(!S.fastRecheckRAF || document.hidden) return tick();
     if(State.rafScheduled) return; State.rafScheduled=true; requestAnimationFrame(()=>{State.rafScheduled=false;tick();});
   }
 
-  function evaluate(video, ccText, captionsExist, captionsBottomed) {
+  function evaluate(video, ccText, captionsExist, captionsBottomed, fresh, newLine) {
     const t = Date.now();
-
-    // Caption gap transition — detect when captions return after a meaningful gap (>=1s).
-    // Sets a 2s boost window so the first ad captions get +8 confidence,
-    // filling the dead zone before captionLoss fires at 2.5s.
-    const captionGapMs = (captionsExist && State.lastCcSeenMs > 0) ? (t - State.lastCcSeenMs) : 0;
-    if (captionGapMs >= 1000) {
-      State.captionReturnBoostUntil = t + 2000;
-      State.lastCaptionGapMs = captionGapMs;
-    }
-
-    if (captionsExist) State.lastCcSeenMs = t;
-    const noCcMs = t - State.lastCcSeenMs;
-
-    // Note: capsRatio history no longer cleared on caption loss —
-    // CAPS_HEAVY suppression uses avg check, and clearing prevented
-    // CASE_SHIFT_PROGRAM from ever firing after ad breaks.
+    const gap = State.lastCcSeenMs ? t - State.lastCcSeenMs : 0;
+    const unavailable = (!captionsExist && (!State.lastCcSeenMs || gap >= 15000)) ||
+      (captionsExist && t - State.lastChange >= 15000);
+    // Count observations once, before either scoring pass.
+    if (captionsExist) {
+      if (State.noCcConsec && gap >= 1000 && gap < 15000) {
+        State.captionReturnBoostUntil = t + 2000;
+        State.lastCaptionGapMs = gap;
+      }
+      if (State.noCcConsec >= S.noCcHitsToMute && gap >= S.muteOnNoCCDelayMs && gap < 15000)
+        State.lastCaptionLossEndMs = t;
+      State.lastCcSeenMs = t;
+      State.noCcConsec = 0;
+    } else if (t >= State.bootGraceUntil && !unavailable) State.noCcConsec++;
+    State.bottomConsec = captionsExist && captionsBottomed ? State.bottomConsec + 1 : 0;
+    const noCcMs = captionsExist ? 0 : gap;
 
     // Pre-compute features for signals
     const textFeatures = TextAnalyzer.analyze(ccText);
@@ -1421,26 +1363,34 @@
       }
     }
 
-    // DOM probe: check if player has ad-showing class (works on youtube.com, may work on tv.youtube.com)
-    const domAdShowing = !!document.querySelector('.html5-video-player.ad-showing');
-
-    // Track when captions return after a captionLoss period (for testimonialAd signal)
-    // Must happen BEFORE collectAll() because captionLoss handler resets noCcConsec
-    if (captionsExist && State.noCcConsec >= S.noCcHitsToMute) State.lastCaptionLossEndMs = Date.now();
-
-    const env = { captionsExist, captionsBottomed, noCcMs, textFeatures, imperativeScore, conversationalScore, guestIntroDetected, guestIntroMatch, domAdShowing };
+    const domAdShowing = !!video.closest('.html5-video-player.ad-showing');
+    const env = { unavailable, captionsExist, captionsBottomed, noCcMs, textFeatures, imperativeScore, conversationalScore, guestIntroDetected, guestIntroMatch, domAdShowing };
 
     // Collect signals from latest line
     const signalsLatest = SignalCollector.collectAll(ccText || '', env);
+    // Only explicit v5 corrections, never inferred boundaries or older manual-mute flags.
+    if (S.learnCorrections && ccText.length >= 32 && ccText.length <= 200) {
+      const key = ccText.toLowerCase().replace(/\s+/g,' ');
+      const example = _feedbackLog.slice(-200).reverse().find(e => e.correctedCaption === key);
+      if (example) signalsLatest.push({source:'correction', weight:example.wasMuted ? -20 : 20,
+        label:'Prior correction', match:ccText});
+    }
+    // A generic teaser must not cancel a current break cue.
+    if (signalsLatest.some(s => ['breakCue','hardPhrase'].includes(s.source))) {
+      const i = signalsLatest.findIndex(s => s.source === 'programAllow');
+      if (i >= 0) signalsLatest.splice(i, 1);
+    }
     const confLatest = calculateConfidence(signalsLatest);
 
     // Also run detection on the full caption window for broader context
     let signals = signalsLatest, confidence = confLatest;
-    if (State.captionWindow.length >= 2 && noCcMs < S.muteOnNoCCDelayMs) {
+    if (captionsExist && State.captionWindow.length >= 2 &&
+        !signalsLatest.some(s => ['correction','breakCue','returnFromBreak','hardPhrase','programAllow','anchorName','speakerMarker'].includes(s.source))) {
       const windowText = State.captionWindow.join(' ');
       const winFeatures = TextAnalyzer.analyze(windowText);
       const envWindow = { ...env, textFeatures: winFeatures, imperativeScore: TextAnalyzer.imperativeScore(windowText), conversationalScore: TextAnalyzer.conversationalScore(windowText) };
-      const signalsWindow = SignalCollector.collectAll(windowText, envWindow);
+      const signalsWindow = SignalCollector.collectAll(windowText, envWindow)
+        .filter(s => !['breakCue','hardPhrase','returnFromBreak','programAllow','anchorName','speakerMarker','caseShift'].includes(s.source));
       const confWindow = calculateConfidence(signalsWindow);
       // Use whichever has higher absolute deviation from neutral (50)
       if (Math.abs(confWindow - 50) > Math.abs(confLatest - 50)) {
@@ -1481,7 +1431,7 @@
     }
 
     // Mild signal gate: prevent mild-only signals from crossing threshold
-    const MILD_SOURCES = new Set(['captionBottomed', 'shortPunchyLines']);
+    const MILD_SOURCES = new Set(['captionBottomed', 'shortPunchyLines', 'captionGapReturn']);
     const positiveSignals = signals.filter(s => s.weight > 0);
     const allMild = positiveSignals.length > 0 && positiveSignals.every(s =>
       MILD_SOURCES.has(s.source) || (s.source === 'textFeatures' && s.weight <= 10)
@@ -1499,8 +1449,11 @@
     State.currentConfidence = confidence;
 
     // Decide mute state
-    const decision = decide(confidence, signals);
-    passiveBoundaryCheck(confidence, decision, signals);
+    const automatic = decide(confidence, signals, fresh, newLine, unavailable);
+    passiveBoundaryCheck(confidence, automatic, signals);
+    const reason = State.manualMuteActive ? 'MANUAL_MUTE' : !State.enabled ? 'DISABLED' :
+      t < State.manualOverrideUntil ? 'MANUAL_OVERRIDE' : null;
+    const decision = reason ? {shouldMute: State.manualMuteActive, reason, virtualReason: automatic.reason} : automatic;
 
     // Store last signals for feedback system
     State.lastSignals = signals;
@@ -1519,16 +1472,15 @@
     if (State.tuningActive) {
       const elapsed = t - State.tuningStartMs;
       const lastSnap = State.tuningSnapshots[State.tuningSnapshots.length - 1];
-      if (!lastSnap || elapsed - lastSnap.elapsed >= 5000) {
+      if (!lastSnap || lastSnap.autoMuted !== State.autoMuted || elapsed - lastSnap.elapsed >= 5000) {
         State.tuningSnapshots.push({
-          elapsed, ts: nowStr(), confidence, muted: decision.shouldMute,
+          elapsed, ts: nowStr(), confidence, muted: decision.shouldMute, autoMuted: State.autoMuted, phase: State.phase,
           reason: decision.reason,
           signals: signals.map(s => ({source:s.source, weight:s.weight, match:s.match})),
           caption: truncate(ccText, 200),
           adLock: t < State.adLockUntil,
         });
       }
-      if (t >= State.tuningEndMs) endTuningSession();
     }
 
     // Passive log snapshot collection
@@ -1540,37 +1492,32 @@
   }
 
   function tick(){
+    if (NS._lastUrl !== location.href) NS.onRouteChange();
+    if (State.tuningActive && Date.now() >= State.tuningEndMs) endTuningSession();
     const {video,captionWindow}=detectNodes();
-    if(!video){ if(State.videoRef)log('Video disappeared; waiting…'); State.videoRef=null; updateHUDText('Waiting for player…',0,[],false); return; }
-    if(!State.videoRef){
-      State.videoRef=video; log('Player found. Ready.');
-      State.reset(false);
-      attachVideoWatchdog(video);
+    bindPlayer(video, captionWindow);
+    if (!video) { updateHUDText('Waiting for player…',0,[],false); return; }
+    reconcileAudio();
+    if (video.paused || video.seeking || video.readyState < 2) {
+      State.lastCcSeenMs = State.noCcConsec = 0;
+      State.lastChange = Date.now();
+      setMuted(video, State.manualMuteActive || (State.enabled && State.autoMuted && Date.now() >= State.manualOverrideUntil),
+        {reason:'WAITING', ccSnippet:'', signals:[]});
+      return;
     }
 
     // Detect fresh boot or tab wake-up — suppress captionLoss to prevent chatter
     const _now = Date.now();
     if (State.lastTickMs === 0 || (_now - State.lastTickMs) > 30000) {
       State.bootGraceUntil = _now + 15000;
+      State.lastCcSeenMs = State.noCcConsec = 0;
       if (State.lastTickMs > 0) log('Tab wake detected — captionLoss suppressed for 15s');
     }
     State.lastTickMs = _now;
 
     let ccText='',captionsExist=false,captionsBottomed=false;
     if(captionWindow){
-      // Hide or show captions based on setting - only update if changed to prevent flickering
-      if(S.hideCaptions!==State.lastCaptionVisibility){
-        State.lastCaptionVisibility=S.hideCaptions;
-        if(S.hideCaptions){
-          // Use setAttribute for more forceful style override
-          captionWindow.setAttribute('style',(captionWindow.getAttribute('style')||'')+';opacity:0!important;visibility:hidden!important;pointer-events:none!important');
-        }else{
-          // Remove our overrides by resetting to original style without our additions
-          const styleAttr=captionWindow.getAttribute('style')||'';
-          const cleanedStyle=styleAttr.replace(/;?opacity:0!important/g,'').replace(/;?visibility:hidden!important/g,'').replace(/;?pointer-events:none!important/g,'');
-          captionWindow.setAttribute('style',cleanedStyle);
-        }
-      }
+      captionWindow.classList.toggle('yttp-hidden-cc', S.hideCaptions);
 
       ccText=(captionWindow.textContent||'').trim();
       captionsExist=ccText.length>0;
@@ -1578,7 +1525,11 @@
       captionsBottomed=!!(b && b!=='auto' && b!=='');
     }
 
-    if(ccText && ccText!==State.lastCaptionLine){
+    const fresh = !!ccText && ccText !== State.lastCaptionLine;
+    const newLine = fresh && (!State.lastCaptionLine || !ccText.startsWith(State.lastCaptionLine));
+    if (fresh) {
+      State.lastChange = _now;
+      if (!newLine) State.captionWindow.pop();
       State.lastCaptionLine=ccText;
       pushCaption(ccText);
       // Sliding caption window
@@ -1594,14 +1545,7 @@
       if (_capsSubstantial) State._pendingCapsRatio = TextAnalyzer.analyze(ccText).capsRatio;
     }
 
-    evaluate(video,ccText,captionsExist,captionsBottomed);
-
-    // Belt-and-suspenders: enforce mute during adLock regardless of decision
-    // Catches external unmutes (DAI transitions, YTTV JS resetting volume)
-    if (Date.now() < State.adLockUntil && State.lastMuteState === true && video) {
-      if (S.useTrueMute && !video.muted) { video.muted = true; }
-      else if (!S.useTrueMute && video.volume > 0.02) { video.volume = 0.01; }
-    }
+    evaluate(video,ccText,captionsExist,captionsBottomed,fresh,newLine);
 
     // Push capsRatio after evaluate so caseShift compares current vs prior history
     if (State._pendingCapsRatio !== undefined) {
@@ -1621,31 +1565,26 @@
     if(S.showHUD){hudFadeTo(true);updateHUDText('Initializing…',0,[],false);}
     else {hudFadeTo(false);}
     ensureControlButtons();
+    refreshControls();
   }
 
   /* ---------- OBSERVERS ---------- */
-  function attachCcObserver(){
-    const {captionWindow}=detectNodes(); if(!captionWindow)return;
-    if(!NS.ccObserver) NS.ccObserver=new MutationObserver(()=>scheduleImmediateCheck()); else {try{NS.ccObserver.disconnect();}catch{}}
-    try{
-      NS.ccObserver.observe(captionWindow,{subtree:true,childList:true,characterData:true});
-      log('CC observer attached.');
-      if(NS.ccAttachTimer){clearInterval(NS.ccAttachTimer);NS.ccAttachTimer=null;}
-    }catch{}
-  }
-  if(NS.ccAttachTimer)clearInterval(NS.ccAttachTimer);
-  NS.ccAttachTimer=setInterval(attachCcObserver,1000);
 
   function watchRouteChanges() {
     function onRouteChange() {
       if (NS._lastUrl === location.href) return;
       NS._lastUrl = location.href;
       log('Route change →', NS._lastUrl);
+      if (!State.manualMuteActive) bindPlayer(null, null);
+      else State.videoRef?.removeEventListener('volumechange', reconcileAudio);
+      _cacheValidUntil = 0;
       State.reset(true);
+      if (State.manualMuteActive) bindPlayer(detectNodes().video, null);
       if (NS.hudTimer) { clearTimeout(NS.hudTimer); NS.hudTimer = null; }
       if (NS.hudAnimTimer) { clearTimeout(NS.hudAnimTimer); NS.hudAnimTimer = null; }
       startLoop();
     }
+    NS.onRouteChange = onRouteChange;
     const origPush = history.pushState;
     history.pushState = function() { origPush.apply(this, arguments); onRouteChange(); };
     const origReplace = history.replaceState;
@@ -1683,12 +1622,12 @@
       'background:#1f6feb','color:#fff','border:none','border-radius:8px',
       'padding:8px 10px','font:12px/1.3 system-ui,sans-serif',
       'box-shadow:0 6px 18px rgba(0,0,0,.3)','cursor:pointer','pointer-events:auto',
-      'min-width:160px','text-align:center'
+      'min-width:76px','text-align:center'
     ].join(';');
 
     // Flag Incorrect State button (row 1)
     const flagBtn=document.createElement('button');
-    flagBtn.textContent='Flag Incorrect State';
+    flagBtn.textContent='Correct';
     flagBtn.style.cssText=btnStyle.replace('#1f6feb','#e5534b');
     flagBtn.addEventListener('click',flagIncorrectState);
     row1.appendChild(flagBtn); NS.flagBtn=flagBtn;
@@ -1725,11 +1664,12 @@
   function flagIncorrectState(){
     const {captionWindow,video}=detectNodes();
     const cc=(captionWindow?.textContent||'').trim();
-    const wasMuted=State.lastMuteState===true;
+    const wasMuted=State.autoMuted;
 
     const entry = {
       timestamp: new Date().toISOString(),
       action: wasMuted ? 'FALSE_POSITIVE' : 'FALSE_NEGATIVE',
+      correctedCaption: cc.length >= 32 && cc.length <= 200 ? cc.toLowerCase().replace(/\s+/g,' ') : null,
       wasMuted,
       captionText: truncate(cc, 200),
       lastNLines: [...State.captionWindow],
@@ -1770,11 +1710,14 @@
 
     if(video){
       if(wasMuted){
+        State.autoMuted=false;
         State.adLockUntil=0;
         State.programQuorumCount=S.programQuorumLines;
         State.manualOverrideUntil=Date.now()+S.manualOverrideMs;
         setMuted(video,false,{reason:'FLAG_UNMUTE',match:null,ccSnippet:truncate(cc),noCcMs:Date.now()-State.lastCcSeenMs,confidence:State.currentConfidence,signals:[]});
       }else{
+        State.autoMuted=true;
+        State.manualOverrideUntil=0;
         State.adLockUntil=Date.now()+S.minAdLockMs;
         State.programVotes=0;
         State.programQuorumCount=0;
@@ -1788,7 +1731,7 @@
   function flagTuningOnly() {
     const {captionWindow}=detectNodes();
     const cc=(captionWindow?.textContent||'').trim();
-    const wasMuted=State.lastMuteState===true;
+    const wasMuted=State.autoMuted;
 
     const entry = {
       timestamp: new Date().toISOString(),
@@ -1848,12 +1791,14 @@
 
   /* ---------- TUNING SESSION ---------- */
   function startTuningSession() {
+    if (document.getElementById('yttp-tuning-dl')) return;
     State.tuningActive = true;
+    refreshControls();
     State.tuningStartMs = Date.now();
     State.tuningEndMs = Date.now() + S.tuningDurationMs;
     State.tuningSnapshots = [];
     State.tuningFlags = [];
-    State.tuningLogStartIdx = window._captions_log.length;
+    State.tuningCaptions = [];
     log('Tuning session started (' + (S.tuningDurationMs / 60000) + ' min)');
     if (NS.tuningBtn) {
       NS.tuningBtn.textContent = 'Stop Tuning';
@@ -1865,6 +1810,8 @@
   function stopTuningSession() {
     if (!State.tuningActive) return;
     State.tuningActive = false;
+    State.tuningStopped = Date.now();
+    refreshControls();
     log('Tuning session ended');
     if (NS.tuningBtn) {
       NS.tuningBtn.textContent = 'Start Tuning';
@@ -1897,7 +1844,7 @@
         '<div>Snapshots: <b>' + snaps.length + '</b> | Muted: <b>' + mutePercent + '%</b> | Avg confidence: <b>' + avgConf + '</b></div>' +
         '<div>Flags: <b>' + flags.length + '</b> (FP: ' + fpCount + ', FN: ' + fnCount + ')</div>' +
       '</div>' +
-      '<div style="margin-bottom:10px;">' +
+      '<details style="margin-bottom:10px"><summary style="cursor:pointer">Optional feedback</summary><div>' +
         '<div style="font-weight:600;margin-bottom:6px;">Were there commercial breaks during this session?</div>' +
         '<label style="margin-right:12px;"><input type="radio" name="yttp-had-ads" value="yes"> Yes</label>' +
         '<label style="margin-right:12px;"><input type="radio" name="yttp-had-ads" value="no"> No</label>' +
@@ -1913,7 +1860,7 @@
       '<div style="margin-bottom:14px;">' +
         '<div style="font-weight:600;margin-bottom:6px;">Notes (optional)</div>' +
         '<textarea id="yttp-tuning-notes" rows="3" style="width:100%;box-sizing:border-box;background:#000;color:#fff;border:1px solid #333;border-radius:7px;padding:6px;font:12px system-ui,sans-serif;" placeholder="Any observations about what went wrong..."></textarea>' +
-      '</div>' +
+      '</div></details>' +
       '<div style="display:flex;gap:8px;">' +
         '<button id="yttp-tuning-dl" style="' + dlgBtn + '">Download Report</button>' +
         '<button id="yttp-tuning-close" style="' + dlgBtn + ';background:#444">Close</button>' +
@@ -1935,17 +1882,17 @@
   }
 
   function downloadTuningReport(hadAds, errorLoc, notes) {
-    const captions = window._captions_log.slice(State.tuningLogStartIdx);
+    const captions = State.tuningCaptions;
     const snaps = State.tuningSnapshots;
     const flags = State.tuningFlags;
     const mutedCount = snaps.filter(s => s.muted).length;
     const report = {
-      version: '4.5.2',
+      version: '5.0.0',
       reportType: 'tuning_session',
       sessionId: 'tuning-' + new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19),
       startTime: new Date(State.tuningStartMs).toISOString(),
-      endTime: new Date().toISOString(),
-      durationMs: Date.now() - State.tuningStartMs,
+      endTime: new Date(State.tuningStopped).toISOString(),
+      durationMs: State.tuningStopped - State.tuningStartMs,
       url: location.href,
       settings: {
         confidenceThreshold: S.confidenceThreshold,
@@ -1979,11 +1926,14 @@
 
   const SETTING_FIELDS = [
     // General tab
-    { id: 'useTrueMute', tab: 'general', type: 'checkbox', label: 'True mute (vs low volume)' },
-    { id: 'debug', tab: 'general', type: 'checkbox', label: 'Console debug logging' },
-    { id: 'showTuningUI', tab: 'general', type: 'checkbox', label: 'Show tuning session button', section: 'Debug / Tuning' },
-    { id: 'passiveLogging', tab: 'general', type: 'checkbox', label: 'Enable passive logging (continuous)' },
-    { id: 'hideCaptions', tab: 'general', type: 'checkbox', label: 'Hide captions from view', section: 'Caption Display' },
+    { id:'startMuted', tab:'general', type:'checkbox', label:'Start muted on page load (speaker resumes auto)' },
+    { id:'hideCaptions', tab:'general', type:'checkbox', label:'Hide captions while detecting ads' },
+    { id:'useTrueMute', tab:'general', type:'checkbox', label:'Mute ads completely (off uses 1% volume)' },
+    { id:'learnCorrections', tab:'actions', type:'checkbox', label:'Use exact caption matches from my corrections' },
+    { id:'keepCaptions', tab:'actions', type:'checkbox', label:'Save caption history locally' },
+    { id:'showTuningUI', tab:'actions', type:'checkbox', label:'Show tuning shortcuts over video' },
+    { id:'passiveLogging', tab:'actions', type:'checkbox', label:'Record diagnostics and export every 15 minutes' },
+    { id:'debug', tab:'actions', type:'checkbox', label:'Debug console' },
     // HUD tab
     { id: 'showHUD', tab: 'hud', type: 'checkbox', label: 'Show HUD always' },
     { id: 'hudAutoOnMute', tab: 'hud', type: 'checkbox', label: 'Auto HUD on mute' },
@@ -2048,6 +1998,23 @@
     return out;
   }
 
+  function importSettings(raw) {
+    if (!raw || Array.isArray(raw) || typeof raw !== 'object') throw Error('Invalid settings');
+    const next = {...DEFAULTS};
+    for (const f of [...SETTING_FIELDS, {id:'captionLogLimit', min:200, max:50000}]) {
+      if (!Object.hasOwn(raw, f.id)) continue;
+      const value = raw[f.id];
+      if (Array.isArray(DEFAULTS[f.id])) {
+        if (!Array.isArray(value) || !value.every(v => typeof v === 'string')) throw Error(f.id);
+      } else if (typeof value !== typeof DEFAULTS[f.id] ||
+        (f.options && !f.options.some(([key]) => key === value)) ||
+        (typeof value === 'number' && (!Number.isInteger(value) || value < f.min || value > f.max))) {
+        throw Error(f.id);
+      }
+      next[f.id] = value;
+    }
+    return next;
+  }
   function buildPanel(){
     if(NS.panelEl)return NS.panelEl;
     const panel=document.createElement('div'); NS.panelEl=panel;
@@ -2088,14 +2055,14 @@
     // Actions tab (static)
     const kbdS='background:#222;border:1px solid #444;border-radius:4px;padding:1px 6px;font:11px ui-monospace,Menlo,Consolas,monospace;color:#aaa;white-space:nowrap';
     const menuBtn=(id,label,shortcut,bg)=>`<button id="${id}" style="${btnS}${bg?';background:'+bg:''};display:flex;justify-content:space-between;align-items:center;width:100%;"><span>${label}</span>${shortcut?'<kbd style="'+kbdS+'">'+shortcut+'</kbd>':''}</button>`;
+    tabContent.general += menuBtn('toggleEnabled','Pause automation','Ctrl+M') +
+      menuBtn('flagState','Correct detection','Ctrl+Shift+F','#444');
     tabContent.actions = `
       <div style="display:grid;gap:8px;">
-        <div style="font-weight:600;font-size:13px;">Controls</div>
-        ${menuBtn('toggleEnabled','Toggle Script On/Off','Ctrl+M')}
-        ${menuBtn('flagState','Flag Incorrect State','Ctrl+Shift+F','#e5534b')}
         ${menuBtn('startTuning','Start Tuning Session','Ctrl+Shift+T','#238636')}
-        <div style="font-size:12px;color:#888;margin-top:-4px;">Timed diagnostic session — actively flag errors, then download a report for analysis.</div>
+        ${tabContent.actions}
       </div>
+      <details><summary style="cursor:pointer">Logs and downloads</summary>
       <div style="display:grid;gap:8px;border-top:1px solid #333;padding-top:8px;">
         <div style="font-weight:600;font-size:13px;">Logs</div>
         ${menuBtn('dl','Download Captions','Ctrl+D')}
@@ -2109,8 +2076,8 @@
         <div style="font-weight:600;font-size:13px;">Caption Logging</div>
         <label>Caption log limit (lines) <input id="captionLogLimit" type="number" min="200" max="50000" style="${inputS}"></label>
       </div>
-      <div style="display:grid;gap:8px;border-top:1px solid #333;padding-top:8px;">
-        <div style="font-weight:600;font-size:13px;">Settings Management</div>
+      </details><details><summary style="cursor:pointer">Import, export and reset</summary>
+      <div style="display:grid;gap:8px;padding-top:8px;">
         ${menuBtn('export','Export Settings to File','')}
         <label style="${btnS};display:flex;justify-content:center;align-items:center;position:relative;overflow:hidden;">Import Settings<input id="import" type="file" accept="application/json" style="opacity:0;position:absolute;left:0;top:0;width:100%;height:100%;cursor:pointer;"></label>
         ${menuBtn('refreshDetection','Refresh Detection Settings','','#238636')}
@@ -2118,10 +2085,10 @@
         ${menuBtn('reset','Reset All to Defaults','','#444')}
         ${menuBtn('clearCache','Clear All Cache (Remove Stale Data)','','#8b0000')}
         <div style="font-size:11px;color:#888;margin-top:-4px;">Removes all stored data (settings, logs, feedback) including stale entries from old versions. Script will reload with fresh defaults.</div>
-      </div>`;
+      </div></details>`;
 
     const tabBar = tabNames.map((tn,i) =>
-      `<button class="yttp-tab" data-tab="${tn}" style="${tabS}${i===0?';'+activeTabS:''}">${tn[0].toUpperCase()+tn.slice(1)}</button>`
+      `<button class="yttp-tab" data-tab="${tn}" style="${tabS}${i===0?';'+activeTabS:''}">${tn==='actions'?'Tuning':tn==='hud'?'Display':tn[0].toUpperCase()+tn.slice(1)}</button>`
     ).join('');
 
     const tabPanels = tabNames.map((tn,i) =>
@@ -2130,13 +2097,13 @@
 
     panel.innerHTML = _html(`
       <div style="display:flex;align-items:center;gap:8px;padding:10px 12px;border-bottom:1px solid #333;">
-        <div style="font-weight:600;font-size:14px;">YTTV Auto-Mute v4.5.2 — Settings</div>
+        <div style="font-weight:600;font-size:14px;">YTTV Auto-Mute v5.0.0 — Settings</div>
         <div style="margin-left:auto;display:flex;gap:8px;">
           <button id="yttp-save" style="${btnS}">Save & Apply</button>
           <button id="yttp-close" style="${btnS};background:#444">Close</button>
         </div>
       </div>
-      <div style="display:flex;border-bottom:1px solid #333;background:#0d1117;">${tabBar}</div>
+      <div style="display:flex;overflow-x:auto;border-bottom:1px solid #333;background:#0d1117;">${tabBar}</div>
       <div style="overflow:auto;flex:1;">${tabPanels}</div>`);
     document.documentElement.appendChild(panel);
 
@@ -2164,7 +2131,7 @@
 
     // Action buttons
     panel.querySelector('#yttp-close').onclick = () => togglePanel();
-    panel.querySelector('#toggleEnabled').onclick = () => { State.enabled = !State.enabled; log(`Toggled → ${State.enabled ? 'ENABLED' : 'PAUSED'}`); };
+    panel.querySelector('#toggleEnabled').onclick = toggleAutomation;
     panel.querySelector('#flagState').onclick = () => { flagIncorrectState(); togglePanel(); };
     panel.querySelector('#dl').onclick = downloadCaptionsNow;
     panel.querySelector('#clearlog').onclick = () => { window._captions_log = []; kvSet(CAPLOG_KEY, window._captions_log); alert('Caption log cleared.'); };
@@ -2179,11 +2146,11 @@
     panel.querySelector('#import').onchange = (e) => {
       const f = e.target.files?.[0]; if (!f) return;
       const r = new FileReader();
-      r.onload = () => { try { S = { ...DEFAULTS, ...JSON.parse(r.result) }; PhraseIndex.rebuild(S); saveSettings(S); applySettings(true); alert('Imported.'); NS.panelEl.remove(); NS.panelEl = null; togglePanel(); } catch { alert('Invalid file.'); } };
+      r.onload = () => { try { const next = importSettings(JSON.parse(r.result)); PhraseIndex.rebuild(next); S = next; saveSettings(S); applySettings(true); alert('Imported.'); NS.panelEl.remove(); NS.panelEl = null; togglePanel(); } catch { alert('Invalid file.'); } };
       r.readAsText(f);
     };
     panel.querySelector('#refreshDetection').onclick = () => {
-      const USER_PREFS = ['useTrueMute','debug','showTuningUI','hideCaptions','showHUD','hudAutoOnMute','showConfidenceMeter','showHudSlider','confidenceMeterStyle','confidenceThreshold','hudAutoDelayMs','hudFadeMs','hudSlidePx','captionLogLimit','volumeRampMs','passiveLogging'];
+      const USER_PREFS = ['startMuted','learnCorrections','keepCaptions','useTrueMute','debug','showTuningUI','hideCaptions','showHUD','hudAutoOnMute','showConfidenceMeter','showHudSlider','confidenceMeterStyle','confidenceThreshold','hudAutoDelayMs','hudFadeMs','hudSlidePx','captionLogLimit','volumeRampMs','passiveLogging'];
       const preserved = {};
       USER_PREFS.forEach(k => { if (k in S) preserved[k] = S[k]; });
       S = { ...DEFAULTS, ...preserved };
@@ -2192,7 +2159,9 @@
       alert('Detection settings refreshed. Your UI preferences were kept.');
     };
     panel.querySelector('#reset').onclick = () => { if (!confirm('Reset to defaults?')) return; S = { ...DEFAULTS }; PhraseIndex.rebuild(S); saveSettings(S); applySettings(true); NS.panelEl.remove(); NS.panelEl = null; togglePanel(); };
-    panel.querySelector('#clearCache').onclick = () => { if (!confirm('Clear ALL cached data? This removes settings, logs, feedback, and stale entries from old versions. The page will reload with fresh defaults.')) return; const n = kvClearAll(); window._captions_log = []; _feedbackLog = []; log(`Cleared ${n} storage entries`); location.reload(); };
+    panel.querySelector('#clearCache').onclick = () => { if (!confirm('Clear ALL cached data? This removes settings, logs, feedback, and stale entries from old versions. The page will reload with fresh defaults.')) return; clearing = true; stopPassiveSaveTimer(); clearTimeout(_logFlushTimer);
+      try { sessionStorage.removeItem(MUTE_PERSIST_KEY); } catch {}
+      const n = kvClearAll(); window._captions_log = []; _feedbackLog = []; log(`Cleared ${n} storage entries`); location.reload(); };
     const _tuneBtn = panel.querySelector('#startTuning');
     if (_tuneBtn) {
       const _tuneLbl = _tuneBtn.querySelector('span');
@@ -2205,18 +2174,37 @@
       PhraseIndex.rebuild(S);
       saveSettings(S);
       applySettings(true);
-      if (NS.tuningBtn) NS.tuningBtn.style.display = S.showTuningUI ? '' : 'none';
-      startPassiveSaveTimer();
-      alert('Settings saved and applied.');
+      refreshControls();
+      togglePanel();
     };
     return panel;
   }
-  function togglePanel(){ if(!NS.panelEl)buildPanel(); NS.panelEl.style.display=(NS.panelEl.style.display==='none'?'flex':'none'); }
-  function applySettings(restart=false){ if(NS.hudEl)NS.hudEl.style.transition=`opacity ${S.hudFadeMs|0}ms ease, transform ${S.hudFadeMs|0}ms ease`; if(restart)startLoop(); }
+  function refreshControls() {
+    const visible = S.showTuningUI || State.tuningActive;
+    if (NS.btnContainer) NS.btnContainer.style.display = visible ? 'flex' : 'none';
+    if (NS.tuningBtn) NS.tuningBtn.style.display = '';
+    const tune = NS.panelEl?.querySelector('#startTuning span');
+    if (tune) tune.textContent = State.tuningActive ? 'Stop tuning' : 'Start tuning';
+    const toggle = NS.panelEl?.querySelector('#toggleEnabled span');
+    if (toggle) toggle.textContent = State.enabled ? 'Pause automation' : 'Resume automation';
+  }
+  function togglePanel(){
+    if(!NS.panelEl)buildPanel();
+    refreshControls();
+    NS.panelEl.style.display=NS.panelEl.style.display==='none'?'flex':'none';
+  }
+  function toggleAutomation() {
+    State.enabled = !State.enabled;
+    if (!State.enabled && !State.manualMuteActive) releaseAudio();
+    refreshControls();
+    tick();
+  }
+  function applySettings(restart=false){ if(NS.hudEl)NS.hudEl.style.transition=`opacity ${S.hudFadeMs|0}ms ease, transform ${S.hudFadeMs|0}ms ease`; if(restart){startLoop();startPassiveSaveTimer();} }
 
   /* ---------- HOTKEYS ---------- */
   window.addEventListener('keydown',(e)=>{
-    if(e.ctrlKey && (e.key==='m'||e.key==='M')){State.enabled=!State.enabled;log(`Toggled → ${State.enabled?'ENABLED':'PAUSED'}`);e.preventDefault();}
+    if(e.repeat || e.target?.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(e.target?.tagName)) return;
+    if(e.ctrlKey && e.key.toLowerCase()==='m' && !e.repeat){toggleAutomation();e.preventDefault();}
     if(e.ctrlKey && (e.key==='d'||e.key==='D')){downloadCaptionsNow();e.preventDefault();}
     if(e.ctrlKey && e.shiftKey && (e.key==='s'||e.key==='S')){togglePanel();e.preventDefault();}
     if(e.ctrlKey && e.shiftKey && (e.key==='f'||e.key==='F')){flagIncorrectState();e.preventDefault();}
@@ -2227,15 +2215,8 @@
   applySettings(false);
 
   // Restore mute state across page reloads — prevents unmuted ads on restart
-  const _persistedMute = kvGet(MUTE_PERSIST_KEY, null);
-  if (_persistedMute && _persistedMute.muted && (Date.now() - _persistedMute.t < 300000)) {
-    State.lastMuteState = true;
-    State.adLockUntil = Date.now() + 30000;
-    const _bootVideo = document.querySelector('video');
-    if (_bootVideo) { if (S.useTrueMute) _bootVideo.muted = true; else _bootVideo.volume = 0.01; }
-    log('Restored muted state from prior session');
-  }
-
+  State.manualMuteActive = S.startMuted;
+  State.reset(false);
   startLoop();
 
   // Passive logging session start
@@ -2246,20 +2227,26 @@
       State.passiveSessionStart = Date.now();
       State.passiveLog = [];
     }
-    passiveEvent('session_start', { version: '4.5.2', url: location.href });
+    passiveEvent('session_start', { version: '5.0.0', url: location.href });
     schedulePassiveFlush();
   }
   startPassiveSaveTimer();
+  tick();
 
   window.addEventListener('beforeunload', () => {
-    kvSet(MUTE_PERSIST_KEY, { muted: State.lastMuteState === true, t: Date.now() });
+    if (clearing) return;
+    try {
+      if (State.enabled && State.autoMuted && Date.now() >= State.manualOverrideUntil)
+        sessionStorage.setItem(MUTE_PERSIST_KEY, JSON.stringify({url:location.href, t:Date.now()}));
+      else sessionStorage.removeItem(MUTE_PERSIST_KEY);
+    } catch {}
     if (_logDirty) { kvSet(CAPLOG_KEY, window._captions_log); _logDirty = false; }
     if (S.passiveLogging) {
       passiveEvent('session_end');
       kvSet(PASSIVE_LOG_KEY, State.passiveLog);
-      kvSet(PASSIVE_META_KEY, { sessionStart: State.passiveSessionStart, version: '4.5.2' });
+      kvSet(PASSIVE_META_KEY, { sessionStart: State.passiveSessionStart, version: '5.0.0' });
       passiveAutoSave();
     }
   });
-  log('Booted v4.5.2',{signals:SignalCollector.signals.length,phraseCategories:Object.keys(PhraseIndex.lists).length,confidenceThreshold:S.confidenceThreshold,hideCaptions:S.hideCaptions,confidenceMeter:S.showConfidenceMeter,hudSlider:S.showHudSlider});
+  log('Booted v5.0.0',{signals:SignalCollector.signals.length,phraseCategories:Object.keys(PhraseIndex.lists).length,confidenceThreshold:S.confidenceThreshold,hideCaptions:S.hideCaptions,confidenceMeter:S.showConfidenceMeter,hudSlider:S.showHudSlider});
 })();
