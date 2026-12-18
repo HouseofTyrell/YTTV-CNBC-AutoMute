@@ -40,7 +40,11 @@ FIELDS52 = [m + suffix for m in EXTRA_MODES
             for suffix in ('Muted','Diff','Changes','Correct','ActiveMuted','ActiveDiff')] + [
     m + suffix for m in ('hold15','hold30') for suffix in ('Bridged','Delayed','DelayMs')
 ]
-LABELS = {'legacy516':'v5.1.6', 'hold15':'Break Hold 15s', 'hold30':'Break Hold 30s',
+MODES53 = ['legacy520' if m == 'hold15' else m for m in MODES52]
+# Keep hold15 delay and bridge counters, now measured for production.
+FIELDS53 = [k.replace('hold15','legacy520') if k.startswith('hold15') and
+            k not in ('hold15Bridged','hold15Delayed','hold15DelayMs') else k for k in FIELDS52]
+LABELS = {'legacy520':'v5.2.0', 'legacy516':'v5.1.6', 'hold15':'Break Hold 15s', 'hold30':'Break Hold 30s',
           'breakHold':'Break Hold', 'production':'Production'}
 
 REASONS = {
@@ -85,7 +89,7 @@ def validate_snapshot(s, stamp):
         if s['modes'] or s['signals']:
             raise ValueError()
         return
-    if set(s['modes']) not in (set(MODES), set(ALL_MODES), set(MODES52)):
+    if set(s['modes']) not in (set(MODES), set(ALL_MODES), set(MODES52), set(MODES53)):
         raise ValueError()
     for name, m in s['modes'].items():
         if (not isinstance(m, dict) or set(m) != set('mute score threshold reason bonus lock votes'.split()) or
@@ -114,7 +118,9 @@ def flag_lines(s):
               '|---|---|---|---|---|']
     for mode in s['modes']:
         m = s['modes'][mode]
-        if mode != 'production':
+        if mode == 'production' and 'legacy520' in s['modes']:
+            mode = 'Production (15s)'
+        elif mode != 'production':
             mode = LABELS.get(mode, mode)
         prediction = 'mute' if m['mute'] else 'play'
         match = 'yes' if m['mute'] == (s['expected'] == 'ad') else 'no'
@@ -166,7 +172,8 @@ def accept(data):
     if not isinstance(counts, dict) or set(counts) not in (set(FIELDS), set(FIELDS + STATUS_FIELDS),
             set(FIELDS + STATUS_FIELDS + ACTIVITY_FIELDS),
             set(FIELDS + STATUS_FIELDS + ACTIVITY_FIELDS + HOLD_FIELDS),
-            set(FIELDS + STATUS_FIELDS + ACTIVITY_FIELDS + HOLD_FIELDS + FIELDS52)):
+            set(FIELDS + STATUS_FIELDS + ACTIVITY_FIELDS + HOLD_FIELDS + FIELDS52),
+            set(FIELDS + STATUS_FIELDS + ACTIVITY_FIELDS + HOLD_FIELDS + FIELDS53)):
         raise ValueError()
     if any(type(v) is not int or not (-1 if k == 'playerMuted' else 0) <= v <= 86400000
            for k, v in counts.items()):
@@ -177,13 +184,28 @@ def accept(data):
                 counts['corrections'] + counts['softFlags'] != counts['flags']):
             raise ValueError()
     modes = MODES52 if 'legacy516Muted' in counts else ALL_MODES if 'bridged' in counts else MODES
+    if 'legacy520Muted' in counts:
+        modes = MODES53
+        # The unheld detector and 6s hold release before the 15s production hold.
+        # The 30s hold releases last. Disagreements are relative to production.
+        for prefix in ('', 'Active'):
+            muted = prefix + 'Muted'
+            diff = prefix + 'Diff'
+            prod = counts['production'+muted]
+            if counts['legacy520'+muted] > counts['breakHold'+muted]:
+                raise ValueError()
+            for name in ('legacy520','breakHold','hold30'):
+                delta = counts[name+muted] - prod
+                if counts[name+diff] != (delta if name == 'hold30' else -delta):
+                    raise ValueError()
     for mode, limit in [('breakHold',6000), ('hold15',15000), ('hold30',30000)]:
-        if mode not in modes:
-            continue
         delayed, delay_ms = [hold_field(mode, k) for k in ('delayed','delayMs')]
-        if (counts[mode+'Muted'] != counts['productionMuted'] + counts[mode+'Diff'] or
-                counts[mode+'ActiveMuted'] != counts['productionActiveMuted'] + counts[mode+'ActiveDiff'] or
-                counts[delay_ms] > counts[delayed] * (limit + 4000)):
+        if delayed not in counts:
+            continue
+        if counts[delay_ms] > counts[delayed] * (limit + 4000):
+            raise ValueError()
+        if modes != MODES53 and (counts[mode+'Muted'] != counts['productionMuted'] + counts[mode+'Diff'] or
+                counts[mode+'ActiveMuted'] != counts['productionActiveMuted'] + counts[mode+'ActiveDiff']):
             raise ValueError()
     if 'activeTuning' in counts:
         if counts['activeTuning'] not in (0,1) or counts['activeMs'] > counts['watched']:
@@ -238,7 +260,8 @@ def report(now=None):
     if end > now:
         end -= dt.timedelta(days=1)
     start = end - dt.timedelta(days=1)
-    totals = dict.fromkeys(FIELDS + STATUS_FIELDS + ACTIVITY_FIELDS + HOLD_FIELDS + FIELDS52, 0)
+    totals = dict.fromkeys(FIELDS + STATUS_FIELDS + ACTIVITY_FIELDS + HOLD_FIELDS + FIELDS52 + FIELDS53, 0)
+    promoted = dict.fromkeys(totals, 0)
     current = dict.fromkeys(totals, 0)
     paired = dict.fromkeys(totals, 0)
     covered = classified = 0
@@ -258,7 +281,9 @@ def report(now=None):
                 latest = counts
             for field, value in counts.items():
                 totals[field] += value
-                if 'legacy516Muted' in counts:
+                if 'legacy520Muted' in counts:
+                    promoted[field] += value
+                elif 'legacy516Muted' in counts:
                     current[field] += value
                 elif 'bridged' in counts:
                     paired[field] += value
@@ -299,21 +324,24 @@ def report(now=None):
             matched = f"{paired[m+'Correct']}/{paired['flags']}" if paired['flags'] else 'None labeled'
             out.append(f"| {label} | {paired[m+'Muted']/1000:.1f} | {paired[m+'Changes']} | "
                        f"{paired[m+'ActiveDiff']/1000:.1f} | {matched} |")
-    if current['watched'] or current['flags']:
-        out.extend(['', '## v5.2 comparison', '',
-                    f"Same uploads only · {current['watched']/60000:.1f} min · {current['activeMs']/60000:.1f} min active",
+    for version, data, mode_names in [('v5.2',current,MODES52), ('v5.3',promoted,MODES53)]:
+        if not (data['watched'] or data['flags']):
+            continue
+        out.extend(['', f'## {version} comparison', '',
+                    f"Same uploads only · {data['watched']/60000:.1f} min · {data['activeMs']/60000:.1f} min active",
                     '', '| Mode | Muted (s) | Disagreement (s) | Active disagreement (s) | Changes | Matched flags |',
                     '|---|---:|---:|---:|---:|---:|'])
-        for m in MODES52:
-            matched = f"{current[m+'Correct']}/{current['flags']}" if current['flags'] else 'None labeled'
-            out.append(f"| {LABELS.get(m,m)} | {current[m+'Muted']/1000:.1f} | {current[m+'Diff']/1000:.1f} | "
-                       f"{current[m+'ActiveDiff']/1000:.1f} | {current[m+'Changes']} | {matched} |")
+        for m in mode_names:
+            label = 'Production (15s)' if m == 'production' and mode_names == MODES53 else LABELS.get(m,m)
+            matched = f"{data[m+'Correct']}/{data['flags']}" if data['flags'] else 'None labeled'
+            out.append(f"| {label} | {data[m+'Muted']/1000:.1f} | {data[m+'Diff']/1000:.1f} | "
+                       f"{data[m+'ActiveDiff']/1000:.1f} | {data[m+'Changes']} | {matched} |")
         out.extend(['', '| Hold | Gaps bridged | Delayed releases | Total release delay (s) |',
                     '|---|---:|---:|---:|'])
         for seconds, mode in [(6,'breakHold'), (15,'hold15'), (30,'hold30')]:
-            bridges, releases, delay = [current[hold_field(mode, key)] for key in ('bridged','delayed','delayMs')]
+            bridges, releases, delay = [data[hold_field(mode, key)] for key in ('bridged','delayed','delayMs')]
             out.append(f'| {seconds}s | {bridges} | {releases} | {delay/1000:.1f} |')
-        out.append('Bridged gaps count a production re-mute during a hold. Only flags supply labels.')
+        out.append('Bridged gaps count a v5.2 re-mute during a hold. Delay is measured from v5.2 release. Only flags supply labels.')
     if latest is not None:
         held = 'on' if latest['manualHold'] else 'off'
         player = {-1:'unavailable', 0:'off', 1:'on'}[latest['playerMuted']]
