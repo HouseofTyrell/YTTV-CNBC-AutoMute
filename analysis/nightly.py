@@ -29,7 +29,15 @@ ACTIVITY_FIELDS = ['activeTuning','activeMs'] + [
 ]
 
 
+ALL_MODES = MODES + ['breakHold']
+HOLD_FIELDS = ['bridged','delayed','delayMs'] + [
+    'breakHold'+suffix for suffix in ('Muted','Diff','Changes','Correct','ActiveMuted','ActiveDiff')
+]
+
 REASONS = {
+    'HOLD_WAIT': 'Waiting for return confirmation',
+    'HOLD_CONFIRMED': 'Two distinct program lines',
+    'HOLD_TIMEOUT': 'Six-second hold expired',
     'PLAYER_AD': 'Player marked an ad',
     'AD_LOCK': 'Ad lock still active',
     'CC_UNAVAILABLE': 'Captions unavailable',
@@ -66,7 +74,7 @@ def validate_snapshot(s, stamp):
         if s['modes'] or s['signals']:
             raise ValueError()
         return
-    if set(s['modes']) != set(MODES):
+    if set(s['modes']) not in (set(MODES), set(ALL_MODES)):
         raise ValueError()
     for name, m in s['modes'].items():
         if (not isinstance(m, dict) or set(m) != set('mute score threshold reason bonus lock votes'.split()) or
@@ -93,8 +101,10 @@ def flag_lines(s):
     lines += [f"Prediction age {s['age']} ms", '',
               '| Mode | Prediction | Matches label | Score / threshold | Why |',
               '|---|---|---|---|---|']
-    for mode in MODES:
+    for mode in s['modes']:
         m = s['modes'][mode]
+        if mode == 'breakHold':
+            mode = 'Break Hold'
         prediction = 'mute' if m['mute'] else 'play'
         match = 'yes' if m['mute'] == (s['expected'] == 'ad') else 'no'
         why = [REASONS[m['reason']]]
@@ -139,7 +149,8 @@ def accept(data):
                        (uid, stamp, json.dumps(batch['snapshot'])))
         return uid
     if not isinstance(counts, dict) or set(counts) not in (set(FIELDS), set(FIELDS + STATUS_FIELDS),
-            set(FIELDS + STATUS_FIELDS + ACTIVITY_FIELDS)):
+            set(FIELDS + STATUS_FIELDS + ACTIVITY_FIELDS),
+            set(FIELDS + STATUS_FIELDS + ACTIVITY_FIELDS + HOLD_FIELDS)):
         raise ValueError()
     if any(type(v) is not int or not (-1 if k == 'playerMuted' else 0) <= v <= 86400000
            for k, v in counts.items()):
@@ -149,16 +160,22 @@ def accept(data):
                 counts['manualMs'] > counts['watched'] or counts['manualFlags'] > counts['flags'] or
                 counts['corrections'] + counts['softFlags'] != counts['flags']):
             raise ValueError()
+    modes = ALL_MODES if 'bridged' in counts else MODES
+    if 'bridged' in counts:
+        if (counts['breakHoldMuted'] != counts['productionMuted'] + counts['breakHoldDiff'] or
+                counts['breakHoldActiveMuted'] != counts['productionActiveMuted'] + counts['breakHoldActiveDiff'] or
+                counts['delayMs'] > counts['delayed'] * 10000):
+            raise ValueError()
     if 'activeTuning' in counts:
         if counts['activeTuning'] not in (0,1) or counts['activeMs'] > counts['watched']:
             raise ValueError()
-        for mode in MODES:
+        for mode in modes:
             for suffix in ('Muted','Diff'):
                 active = counts[mode+'Active'+suffix]
                 rest = counts[mode+suffix] - active
                 if active > counts['activeMs'] or not 0 <= rest <= counts['watched']-counts['activeMs']:
                     raise ValueError()
-    for mode in MODES:
+    for mode in modes:
         if (counts[mode+'Correct'] > counts['flags'] or
                 max(counts[mode+'Muted'], counts[mode+'Diff']) > counts['watched']):
             raise ValueError()
@@ -202,7 +219,8 @@ def report(now=None):
     if end > now:
         end -= dt.timedelta(days=1)
     start = end - dt.timedelta(days=1)
-    totals = dict.fromkeys(FIELDS + STATUS_FIELDS + ACTIVITY_FIELDS, 0)
+    totals = dict.fromkeys(FIELDS + STATUS_FIELDS + ACTIVITY_FIELDS + HOLD_FIELDS, 0)
+    paired = dict.fromkeys(totals, 0)
     covered = classified = 0
     activity_covered = 0
     last_active = None
@@ -220,6 +238,8 @@ def report(now=None):
                 latest = counts
             for field, value in counts.items():
                 totals[field] += value
+                if 'bridged' in counts:
+                    paired[field] += value
         snapshots = [json.loads(row[0]) for row in db.execute(
             'SELECT payload FROM snapshots WHERE stamp >= ? AND stamp < ? ORDER BY stamp, rowid',
             (start.timestamp(), end.timestamp()))]
@@ -246,6 +266,17 @@ def report(now=None):
                     '|---|---:|---:|'])
         for m in MODES:
             out.append(f"| {m} | {totals[m+'ActiveMuted']/1000:.1f} | {totals[m+'ActiveDiff']/1000:.1f} |")
+    if paired['watched'] or paired['flags']:
+        out.extend(['', '## Break Hold vs Production', '',
+                    f"Same uploads only · {paired['watched']/60000:.1f} min · {paired['activeMs']/60000:.1f} min active",
+                    f"Short gaps bridged {paired['bridged']} · Delayed releases {paired['delayed']} · Total release delay {paired['delayMs']/1000:.1f}s",
+                    'A bridged gap means Production muted again before release. This does not verify commercial boundaries.',
+                    '', '| Mode | Predicted mute (s) | Changes | Extra mute while active (s) | Matched flags |',
+                    '|---|---:|---:|---:|---:|'])
+        for m, label in [('production','Production'),('breakHold','Break Hold')]:
+            matched = f"{paired[m+'Correct']}/{paired['flags']}" if paired['flags'] else 'None labeled'
+            out.append(f"| {label} | {paired[m+'Muted']/1000:.1f} | {paired[m+'Changes']} | "
+                       f"{paired[m+'ActiveDiff']/1000:.1f} | {matched} |")
     if latest is not None:
         held = 'on' if latest['manualHold'] else 'off'
         player = {-1:'unavailable', 0:'off', 1:'on'}[latest['playerMuted']]
