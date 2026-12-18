@@ -65,3 +65,25 @@ class Nightly(unittest.TestCase):
             end += dt.timedelta(days=1)
         self.assertIn('1.0 min', nightly.report(end))
         self.assertIn('No playback',nightly.report(end + dt.timedelta(days=1)))
+
+    def test_manual_status_and_feedback(self):
+        self.metrics.update(manualHold=1, playerMuted=1, manualMs=30000, flags=3,
+                            corrections=2, softFlags=1, manualFlags=2)
+        nightly.accept(self.packet())
+        current = dt.datetime.now()
+        end = current.replace(hour=2, minute=0, second=0, microsecond=0)
+        if end <= current:
+            end += dt.timedelta(days=1)
+        report = nightly.report(end)
+        self.assertIn('Script hold on · Player mute on', report)
+        self.assertIn('Manual hold 0.50 min of 1.00 min', report)
+        self.assertIn('Corrections 2 · Soft flags 1 · Flags while held 2', report)
+
+    def test_bad_status(self):
+        self.metrics.update(manualHold=0, playerMuted=-1, manualMs=0, flags=0,
+                            corrections=0, softFlags=0, manualFlags=0)
+        for name, value in [('manualHold',2), ('manualMs',60001), ('manualFlags',1),
+                            ('playerMuted',2), ('corrections',1), ('softFlags',1)]:
+            with self.subTest(name=name), patch.dict(self.metrics,{name:value}):
+                with self.assertRaises(ValueError):
+                    nightly.accept(self.packet())
