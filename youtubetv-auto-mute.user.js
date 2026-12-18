@@ -2,7 +2,7 @@
 // @name         YTTV Auto-Mute (v5.1.0)
 // @namespace    http://tampermonkey.net/
 // @description  Mute YouTube TV commercial breaks using captions and player signals. Includes optional start muted and local diagnostics.
-// @version      5.1.5
+// @version      5.1.6
 // @updateURL    https://raw.githubusercontent.com/HouseofTyrell/YTTV-CNBC-AutoMute/main/youtubetv-auto-mute.user.js
 // @downloadURL  https://raw.githubusercontent.com/HouseofTyrell/YTTV-CNBC-AutoMute/main/youtubetv-auto-mute.user.js
 // @match        https://tv.youtube.com/watch/*
@@ -793,7 +793,8 @@
 
 
   // Each candidate keeps separate decision history. Only production calls setMuted.
-  const modes = ['production','aggressive','conservative','adaptive'];
+  const modes = ['production','aggressive','conservative','adaptive','breakHold'];
+  const modeLabel = name => name === 'breakHold' ? 'Break Hold' : name;
   // Keep @name, @namespace and pairKey stable across releases. Pairing is separate from preferences.
   const fpKey = 'yttv_fingerprints_1', pairKey = 'yttv_pair_1';
   const queueKey = 'yttv_outbox_1';
@@ -841,7 +842,7 @@
     dirty = false;
   }
   function emptyMetrics() {
-    const m = {activeMs:0, watched:0, matches:0, flags:0, manualMs:0, corrections:0, softFlags:0, manualFlags:0};
+    const m = {bridged:0, delayed:0, delayMs:0, activeMs:0, watched:0, matches:0, flags:0, manualMs:0, corrections:0, softFlags:0, manualFlags:0};
     for (const name of modes) for (const suffix of ['Muted','Diff','Changes','Correct','ActiveMuted','ActiveDiff']) m[name+suffix]=0;
     return m;
   }
@@ -858,9 +859,11 @@
       bonus, lock:Math.max(0, Math.ceil((state.adLockUntil-now)/1000)), votes:state.programVotes};
   }
   let previousHold = false, previous, candidates, lastSample, matched, lastKeys, lastHit;
+  let holdStart = null, holdVotes = 0;
   function resetShadow() {
     previous = null;
-    candidates = modes.slice(1).map(() => ({adLockUntil:0, autoMuted:false, lastStrongProgramMs:0,
+    holdStart = null; holdVotes = 0;
+    candidates = modes.slice(1,-1).map(() => ({adLockUntil:0, autoMuted:false, lastStrongProgramMs:0,
       lastProgramGoodMs:0, lastCaptionLossEndMs:0, programVotes:0, programQuorumCount:0}));
     matched = false;
     lastKeys = [];
@@ -890,6 +893,34 @@
       btn.style.background = seconds ? '#16664f' : '#394352';
     }
     NS.btnContainer.style.display = S.showTuningUI || State.tuningActive || seconds ? 'flex' : 'none';
+  }
+  // Mirror production entry exactly. Only simulate a different release.
+  function breakHold(base, signals, newLine, now, continuous) {
+    if (!continuous) { holdStart = null; holdVotes = 0; return base; }
+    const elapsed = holdStart === null ? 0 : now - holdStart;
+    if (base.mute) {
+      if (holdStart !== null && elapsed < 6000) add('bridged');
+      holdStart = null;
+      holdVotes = 0;
+      return base;
+    }
+    if (!previous[0] && holdStart === null) return base;
+    holdStart ??= now;
+    const has = key => signals.some(s=>s.source===key);
+    const clearReturn = ['returnFromBreak','correction','PROGRAM_QUORUM_MET'].includes(base.reason);
+    if (newLine) {
+      const program = ['anchorName','speakerMarker','programAllow','segmentName'].some(has);
+      const ad = ['hardPhrase','breakCue','ctaDetected','brandDetected','adContext','urlOrPhone'].some(has);
+      holdVotes = program && !ad ? holdVotes + 1 : 0;
+    }
+    if (clearReturn || holdVotes >= 2 || elapsed >= 6000) {
+      if (elapsed > 0) { add('delayed'); add('delayMs',elapsed); }
+      const reason = clearReturn ? base.reason : holdVotes >= 2 ? 'HOLD_CONFIRMED' : 'HOLD_TIMEOUT';
+      holdStart = null;
+      holdVotes = 0;
+      return {...base,reason};
+    }
+    return {...base,mute:true,reason:'HOLD_WAIT',lock:Math.ceil((6000-elapsed)/1000),votes:holdVotes};
   }
   function shadowSample(text, signals, confidence, fresh, newLine, unavailable, automatic, playerAd, mild) {
     if (!S.shadowMode) return;
@@ -924,7 +955,10 @@
       rows[modes[i+1]] = modeRecord(choice,score,threshold,state,bonus,now);
     }
     const dt = now-lastSample;
-    if (previous && dt >= 0 && dt <= Math.max(2500, S.intervalMs*2)) {
+    const continuous = previous && dt >= 0 && dt <= Math.max(2500, S.intervalMs*2);
+    rows.breakHold = breakHold(rows.production, signals, newLine, now, continuous);
+    predictions.push(rows.breakHold.mute);
+    if (continuous) {
       const active = Math.max(0, Math.min(now,activeUntil)-Math.max(lastSample,activeFrom));
       add('activeMs',active);
       add('watched',dt);
@@ -984,9 +1018,9 @@
       const header = new Date(f.at).toLocaleTimeString()+' · '+f.kind+' · labeled '+f.expected+
         ' · '+f.override+' · player '+(['unmuted','muted'][f.player] || 'unknown');
       if (f.age < 0) return header+'\nNo recent prediction';
-      const lines = modes.map(name=>{
+      const lines = modes.filter(name=>f.modes[name]).map(name=>{
         const m=f.modes[name];
-        return (m.mute === (f.expected==='ad') ? '✓ ' : '× ')+name+' · '+(m.mute?'mute':'play')+
+        return (m.mute === (f.expected==='ad') ? '✓ ' : '× ')+modeLabel(name)+' · '+(m.mute?'mute':'play')+
           ' · '+m.score+'/'+m.threshold+' · '+m.reason+(m.lock?' · lock '+m.lock+'s':'')+
           (m.bonus?' · fingerprint +'+m.bonus:'');
       });
@@ -1001,7 +1035,9 @@
       's observed · ' + totals.matches + ' repeat hits · ' + totals.flags + ' flags\n' +
       'Manual hold ' + (State.manualMuteActive ? 'on' : 'off') + ' · ' +
       Math.round(totals.manualMs/1000) + 's held · ' + totals.manualFlags + ' flags while held\n' +
-      modes.map(n=>n+'   '+ Math.round(totals[n+'Muted']/1000)+'s predicted mute · '+
+      'Break Hold · '+totals.bridged+' gaps bridged · '+totals.delayed+' delayed releases · '+
+      (totals.delayMs/1000).toFixed(1)+'s total delay\n' +
+      modes.map(n=>modeLabel(n)+'   '+ Math.round(totals[n+'Muted']/1000)+'s predicted mute · '+
         Math.round(totals[n+'Diff']/1000)+'s different').join('\n') +
       '\n' + (pair ? syncMessage || 'Paired locally · pending upload' : 'Local only');
   }
@@ -1361,7 +1397,7 @@
       _passiveFlushTimer = null;
       if (!clearing && _passiveDirty) {
         kvSet(PASSIVE_LOG_KEY, State.passiveLog);
-        kvSet(PASSIVE_META_KEY, { sessionStart: State.passiveSessionStart, version: '5.1.5' });
+        kvSet(PASSIVE_META_KEY, { sessionStart: State.passiveSessionStart, version: '5.1.6' });
         _passiveDirty = false;
       }
     }, 10000);
@@ -1382,7 +1418,7 @@
       .filter(r => r.event === 'boundary')
       .map(r => ({ type: r.type, t: r.t, trigger: r.trigger }));
     const report = {
-      version: '5.1.5',
+      version: '5.1.6',
       format: 'passive_log',
       sessionStart: new Date(State.passiveSessionStart).toISOString(),
       savedAt: new Date().toISOString(),
@@ -1400,7 +1436,7 @@
     const pad = n => String(n).padStart(2, '0');
     const d = new Date(State.passiveSessionStart);
     const n = new Date();
-    const name = `yttp_passive_${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}-${pad(n.getHours())}${pad(n.getMinutes())}_v5.1.5.json`;
+    const name = `yttp_passive_${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}-${pad(n.getHours())}${pad(n.getMinutes())}_v5.1.6.json`;
     downloadText(name, JSON.stringify(report, null, 2));
     log('Passive log auto-saved:', name, `(${State.passiveLog.length} entries)`);
   }
@@ -2278,7 +2314,7 @@
     const flags = State.tuningFlags;
     const mutedCount = snaps.filter(s => s.autoMuted).length;
     const report = {
-      version: '5.1.5',
+      version: '5.1.6',
       reportType: 'tuning_session',
       sessionId: 'tuning-' + new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19),
       startTime: new Date(State.tuningStartMs).toISOString(),
@@ -2502,7 +2538,7 @@
 
     panel.innerHTML = _html(`
       <div style="display:flex;align-items:center;gap:8px;padding:10px 12px;border-bottom:1px solid #333;">
-        <div style="font-weight:600;font-size:14px;">YTTV Auto-Mute v5.1.5 — Settings</div>
+        <div style="font-weight:600;font-size:14px;">YTTV Auto-Mute v5.1.6 — Settings</div>
         <div style="margin-left:auto;display:flex;gap:8px;">
           <button id="yttp-save" style="${btnS}">Save & Apply</button>
           <button id="yttp-close" style="${btnS};background:#444">Close</button>
@@ -2646,7 +2682,7 @@
       State.passiveSessionStart = Date.now();
       State.passiveLog = [];
     }
-    passiveEvent('session_start', { version: '5.1.5', url: location.href });
+    passiveEvent('session_start', { version: '5.1.6', url: location.href });
     schedulePassiveFlush();
   }
   startPassiveSaveTimer();
@@ -2663,9 +2699,9 @@
     if (S.passiveLogging) {
       passiveEvent('session_end');
       kvSet(PASSIVE_LOG_KEY, State.passiveLog);
-      kvSet(PASSIVE_META_KEY, { sessionStart: State.passiveSessionStart, version: '5.1.5' });
+      kvSet(PASSIVE_META_KEY, { sessionStart: State.passiveSessionStart, version: '5.1.6' });
       passiveAutoSave();
     }
   });
-  log('Booted v5.1.5',{signals:SignalCollector.signals.length,phraseCategories:Object.keys(PhraseIndex.lists).length,confidenceThreshold:S.confidenceThreshold,hideCaptions:S.hideCaptions,confidenceMeter:S.showConfidenceMeter,hudSlider:S.showHudSlider});
+  log('Booted v5.1.6',{signals:SignalCollector.signals.length,phraseCategories:Object.keys(PhraseIndex.lists).length,confidenceThreshold:S.confidenceThreshold,hideCaptions:S.hideCaptions,confidenceMeter:S.showConfidenceMeter,hudSlider:S.showHudSlider});
 })();
