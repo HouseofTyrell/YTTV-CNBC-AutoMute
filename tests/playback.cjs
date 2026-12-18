@@ -174,11 +174,11 @@ test('shadow thresholds diverge without changing production audio',t=>{
   const p=player(t);
   const sample=p.w.api.shadowSample;
   sample('hello',[],62,true,true,false,{shouldMute:false},false,false);
-  assert.deepEqual([...p.w.api.predictions],[false,true,false,false]);
+  assert.deepEqual([...p.w.api.predictions],[false,true,false,false,false]);
   assert.equal(p.video.muted,false);
   assert.equal(p.s.adLockUntil,0);
   sample('other',[],66,true,true,false,{shouldMute:true},false,false);
-  assert.deepEqual([...p.w.api.predictions],[true,true,false,true]);
+  assert.deepEqual([...p.w.api.predictions],[true,true,false,true,true]);
 });
 test('fingerprints survive punctuation and changed caption boundaries in adaptive mode only',t=>{
   const p=player(t);
@@ -516,4 +516,54 @@ test('unrelated clicks and expired gestures do not release commercial mute',t=>{
   p.w.api.noteAudioIntent({isTrusted:true,type:'pointerdown',composedPath:()=>[p.video]});
   p.video.muted=false;p.step();
   assert.equal(p.video.muted,true);
+});
+
+test('Break Hold bridges a short gap, records the flag and leaves production audio alone',t=>{
+  const p=player(t,{confidenceThreshold:60,volumeRampMs:0});
+  p.step('back after this');
+  assert.equal(p.w.api.predictions[4],true);
+  p.step('federal reserve');
+  assert.equal(p.video.muted,false);
+  assert.equal(p.w.api.predictions[4],true);
+  p.ui.softFlagBtn.click();
+  const row=p.saved.yttp_feedback_log.at(-1).snapshot.modes.breakHold;
+  assert.equal(row.reason,'HOLD_WAIT');
+  assert.equal(row.threshold,60);
+  assert.equal(p.w.api.totals.breakHoldCorrect,1);
+  for(let i=0;i<3;i++)p.step('federal reserve',1000);
+  p.step('back after this',1000);
+  const m=p.w.api.totals;
+  assert.equal(m.bridged,1);
+  assert.equal(m.breakHoldDiff,4000);
+  assert.equal(m.breakHoldMuted,m.productionMuted+4000);
+  assert.equal(m.productionChanges-m.breakHoldChanges,2);
+  assert.equal(m.delayed,0);
+});
+test('Break Hold releases on clear return, distinct program lines or timeout',t=>{
+  const p=player(t);
+  p.step('back after this');p.step('and we are back');
+  assert.equal(p.w.api.predictions[4],false);
+  p.step('back after this');p.step('federal reserve');
+  p.step('federal reserve meeting',1000);
+  assert.equal(p.w.api.predictions[4],true);
+  p.step('treasury yield',1000);
+  assert.equal(p.w.api.predictions[4],false);
+  assert.equal(p.w.api.totals.delayMs,2000);
+  p.step('back after this');p.step('federal reserve');
+  for(let i=0;i<5;i++)p.step(undefined,1000);
+  assert.equal(p.w.api.predictions[4],true);
+  p.step(undefined,1000);
+  assert.equal(p.w.api.predictions[4],false);
+  assert.equal(p.w.api.totals.delayMs,8000);
+  assert.equal(p.w.api.totals.delayed,2);
+});
+test('Break Hold cannot cross channel changes or gaps in playback',t=>{
+  const p=player(t);
+  p.step('back after this');p.step('federal reserve');
+  p.step('hello',10000);
+  assert.equal(p.w.api.predictions[4],false);
+  p.step('back after this');p.step('federal reserve');
+  p.w.history.pushState({},'', '/watch/next');p.step('hello');
+  assert.equal(p.w.api.predictions[4],false);
+  assert.equal(p.w.api.totals.bridged,0);
 });
