@@ -3,13 +3,13 @@ const {test} = require('node:test');
 const assert = require('node:assert/strict');
 const {JSDOM} = require('jsdom');
 const script = require('node:fs').readFileSync(require.resolve('../youtubetv-auto-mute.user.js'),'utf8');
-function player(t, options={}, initial={}, restore=false) {
+function player(t, options={}, initial={}, restore=false, storage={}, held=false) {
   const dom = new JSDOM('<div class="html5-video-player"><video></video><div class="caption-window"></div></div>',
     {url:'https://tv.youtube.com/watch/test', runScripts:'outside-only',pretendToBeVisual:true});
   const w = dom.window, d = w.document;
   t.after(()=>w.close());
   let time=100000, frame=0;
-  const frames=new Map(), saved={yttp_settings_v5:options};
+  const frames=new Map(), saved=Object.assign(storage,{yttp_settings_v5:options});
   w.GM_getValue=(k,v)=>saved[k]??v;
   w.GM_setValue=(k,v)=>saved[k]=v;
   w.setInterval=w.setTimeout=()=>1;
@@ -20,6 +20,7 @@ function player(t, options={}, initial={}, restore=false) {
   Object.defineProperties(w.HTMLMediaElement.prototype,{paused:{get:()=>false},readyState:{get:()=>4}});
   Object.assign(video,{volume:.4,...initial});
   w.alert=()=>{};
+  if (held) w.sessionStorage.setItem("yttv_manual_hold","1");
   if (restore) w.sessionStorage.setItem("yttp_mute_persist_v5",JSON.stringify({url:w.location.href,t:time}));
   w.eval(script.replace(/\}\)\(\);\s*$/, 'window.api={State,NS,tick,shadowSample,shadowFlag,syncShadow,pairServer,totals,library,get predictions(){return previous}};})();'));
   const {State:s,NS:ui,tick}=w.api;
@@ -222,7 +223,7 @@ test('unaltered audio decisions over 1200 synthetic ticks',t=>{
   }
 });
 test('encryption, retry, receipt, no text and no upload before pairing',async t=>{
-  const p=player(t), w=p.w, packets=[];
+  const p=player(t,{startMuted:true}), w=p.w, packets=[];
   const key=require('node:crypto').randomBytes(32);
   Object.defineProperty(w.crypto,'subtle',{value:require('node:crypto').webcrypto.subtle});
   w.TextEncoder=TextEncoder;
@@ -240,11 +241,13 @@ test('encryption, retry, receipt, no text and no upload before pairing',async t=
   assert.equal(packets.length,0);
   w.api.pairServer();
   for(let i=0;i<100 && !packets.length;i++) await new Promise(r=>setTimeout(r,5));
-  p.step(recurring);p.step('hello');
+  p.step(recurring);p.step("back after this");p.step("and we are back");
   await w.api.syncShadow();
   assert.equal(packets.length,3);
   assert.equal(packets[0].id,packets[1].id);
   assert.ok(packets[2].metrics.watched>0);
+  assert.equal(p.video.muted,true);
+  assert.equal(packets[2].metrics.productionMuted,150);
   assert.ok(!JSON.stringify(packets).includes('bird'));
   assert.equal(p.saved.yttv_outbox_1.length,0);
 });
@@ -260,4 +263,63 @@ test('a later commercial matches, the initial airing cannot train on itself',t=>
   assert.equal(p.w.api.totals.matches,1);
   assert.equal(p.w.api.predictions[3],true);
   assert.equal(p.video.muted,false);
+});
+
+test('explicit manual hold survives repeated player unmutes, sleep, swaps and returns',t=>{
+  const p=player(t);
+  p.ui.muteBtn.click();
+  assert.equal(p.video.muted,true);
+  assert.equal(p.w.sessionStorage.getItem('yttv_manual_hold'),'1');
+  for (const text of ['back after this','and we are back','hello']) {
+    p.video.muted=false;
+    p.video.dispatchEvent(new p.w.Event('volumechange'));
+    assert.equal(p.video.muted,true);
+    p.step(text,3600000);
+    assert.equal(p.s.manualMuteActive,true);
+    assert.equal(p.video.muted,true);
+  }
+  const next=p.d.createElement('video');
+  p.video.replaceWith(next);
+  p.step('and we are back');
+  assert.equal(next.muted,true);
+  next.muted=false;
+  p.step();
+  assert.equal(next.muted,true);
+  p.ui.muteBtn.click();p.step();
+  assert.equal(next.muted,false);
+  assert.equal(p.w.sessionStorage.getItem('yttv_manual_hold'),null);
+});
+test('reload preserves speaker hold, shadow and tuning still track actual decisions',t=>{
+  const p=player(t,{}, {},false,{},true);
+  assert.equal(p.video.muted,true);
+  p.ui.tuningBtn.click();
+  p.step('hello');
+  p.step('back after this');
+  p.step('and we are back',1000);
+  assert.equal(p.video.muted,true);
+  assert.equal(p.w.api.totals.productionMuted,1000);
+  assert.ok(p.w.api.totals.watched>1000);
+  assert.equal(p.s.tuningSnapshots.filter(x=>x.autoMuted).length,1);
+  assert.ok(p.s.tuningSnapshots.every(x=>x.manualHold && x.muted && x.autoReason));
+  p.ui.tuningBtn.click();
+  assert.match(p.d.documentElement.textContent,/Predicted ad: 33%/);
+});
+test('v5.1.0 identity and existing pairing survive an in-place update and settings save',t=>{
+  assert.match(script,/^\/\/ @name +YTTV Auto-Mute \(v5\.1\.0\)$/m);
+  assert.match(script,/^\/\/ @namespace +http:\/\/tampermonkey\.net\/$/m);
+  const key='a'.repeat(64), data={yttv_pair_1:key};
+  const p=player(t,{}, {},false,data);
+  p.ui.settingsBtn.click();
+  assert.match(p.d.querySelector('#shadowStats').textContent,/Paired locally/);
+  p.d.querySelector('#yttp-save').click();
+  assert.equal(data.yttv_pair_1,key);
+  assert.ok(!JSON.stringify(data.yttp_settings_v5).includes(key));
+});
+test('speaker hold interrupts a fade without losing original volume',t=>{
+  const p=player(t);
+  p.step('back after this');p.step('and we are back');p.step();
+  p.ui.muteBtn.click();p.step(undefined,1000);
+  assert.equal(p.video.muted,true);
+  p.ui.muteBtn.click();p.step();p.step(undefined,1000);
+  assert.equal(p.video.volume,.4);
 });
