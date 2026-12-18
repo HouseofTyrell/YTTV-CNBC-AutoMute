@@ -21,6 +21,9 @@ FIELDS = ['watched', 'matches', 'flags'] + [
 ]
 
 
+STATUS_FIELDS = ['manualHold','playerMuted','manualMs','corrections','softFlags','manualFlags']
+
+
 def initialize():
     ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
     key = ROOT / 'pairing.txt'
@@ -42,10 +45,16 @@ def accept(data):
         raise ValueError()
     if type(stamp) is not int or not -60 <= time.time() - stamp <= 86400:
         raise ValueError()
-    if not isinstance(counts, dict) or set(counts) != set(FIELDS):
+    if not isinstance(counts, dict) or set(counts) not in (set(FIELDS), set(FIELDS + STATUS_FIELDS)):
         raise ValueError()
-    if any(type(v) is not int or not 0 <= v <= 86400000 for v in counts.values()):
+    if any(type(v) is not int or not (-1 if k == 'playerMuted' else 0) <= v <= 86400000
+           for k, v in counts.items()):
         raise ValueError()
+    if 'manualHold' in counts:
+        if (counts['manualHold'] not in (0,1) or counts['playerMuted'] not in (-1,0,1) or
+                counts['manualMs'] > counts['watched'] or counts['manualFlags'] > counts['flags'] or
+                counts['corrections'] + counts['softFlags'] != counts['flags']):
+            raise ValueError()
     for mode in MODES:
         if (counts[mode+'Correct'] > counts['flags'] or
                 max(counts[mode+'Muted'], counts[mode+'Diff']) > counts['watched']):
@@ -90,11 +99,18 @@ def report(now=None):
     if end > now:
         end -= dt.timedelta(days=1)
     start = end - dt.timedelta(days=1)
-    totals = dict.fromkeys(FIELDS, 0)
+    totals = dict.fromkeys(FIELDS + STATUS_FIELDS, 0)
+    covered = classified = 0
+    latest = None
     with sqlite3.connect(ROOT / 'stats.sqlite') as db:
-        for (row,) in db.execute('SELECT metrics FROM batches WHERE stamp >= ? AND stamp < ?',
+        for (row,) in db.execute('SELECT metrics FROM batches WHERE stamp >= ? AND stamp < ? ORDER BY stamp, rowid',
                                  (start.timestamp(), end.timestamp())):
-            for field, value in json.loads(row).items():
+            counts = json.loads(row)
+            if 'manualHold' in counts:
+                covered += counts['watched']
+                classified += counts['flags']
+                latest = counts
+            for field, value in counts.items():
                 totals[field] += value
         db.execute('DELETE FROM batches WHERE stamp < ?', (time.time() - 31*86400,))
     out = [f'# Auto-Mute · {start:%Y-%m-%d %H:%M} to {end:%Y-%m-%d %H:%M} local time', '']
@@ -109,6 +125,15 @@ def report(now=None):
                        f"{totals[m+'Correct']}/{totals['flags']} | {totals[m+'Changes']} |")
         out += ['', 'Flags are selected corrections to production. Agreement on them cannot establish overall accuracy.',
                 'Times are summed across sessions by batch end time. Manual audio changes are excluded from predictions.']
+    if latest is not None:
+        held = 'on' if latest['manualHold'] else 'off'
+        player = {-1:'unavailable', 0:'off', 1:'on'}[latest['playerMuted']]
+        out.extend(['', '## Manual mute', '',
+                    f"Last reporting sample · Script hold {held} · Player mute {player}",
+                    f"Manual hold {totals['manualMs']/60000:.2f} min of {covered/60000:.2f} min with status data.",
+                    f"Corrections {totals['corrections']} · Soft flags {totals['softFlags']} · Flags while held {totals['manualFlags']}"])
+    if totals['watched'] > covered or totals['flags'] > classified:
+        out.append(f"Older clients omitted mute status for {(totals['watched']-covered)/60000:.2f} min and flag types for {totals['flags']-classified} flags.")
     reports = ROOT / 'reports'
     reports.mkdir(exist_ok=True)
     content = '\n'.join(out) + '\n'
