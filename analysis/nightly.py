@@ -68,7 +68,7 @@ class Handler(BaseHTTPRequestHandler):
             size = int(self.headers.get('Content-Length', '0'))
             if self.path != '/v1' or not 28 <= size <= 4096:
                 raise ValueError()
-            uid = accept(self.rfile.read(size))
+            uid = accept(bytes.fromhex(self.rfile.read(size).decode("ascii")))
         except (ValueError, TypeError, InvalidTag, TimeoutError, RecursionError):
             self.send_error(400)
             return
