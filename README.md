@@ -28,6 +28,14 @@ The [VM service files](analysis/systemd) assume a dedicated private address on a
 
 **Reading the results** — Disagreement measures how often a candidate would change the production decision. A flag records a selected error in production, so flag agreement alone cannot measure overall ad accuracy. Compare candidates against independently labeled breaks before changing thresholds. The [v5.0 baseline](https://github.com/HouseofTyrell/YTTV-CNBC-AutoMute/tree/b47b969fc855edb0ba695e01f26d86f3c85e9f45) is available for rollback.
 
+## Individual flags
+
+With shadow mode on, open **Tuning → Recent flags** to compare the last ten snapshots. Each click records what the four modes predicted immediately before feedback. A check means the prediction matched the label inferred from the button you pressed. For a missed ad, mute matches. For a show muted by mistake, play matches. The score appears before the threshold. A player marker, return phrase or existing lock can override the score. The signal weights are shared inputs. Each mode has its own decision history, and Adaptive may add a fingerprint bonus.
+
+Paired browsers also queue each snapshot for encrypted upload shortly after the click. The overnight report includes an Individual flags section by click time, with the label, feedback type, review state, manual or automatic audio controls, player mute, prediction age, decision reasons, lock time, votes and weighted cues. Paused playback or predictions older than three seconds are unscored. This information is independent of the aggregate uploads, which are grouped by batch time. Earlier totals cannot be expanded into individual flags.
+
+Snapshot packets omit captions, matched text, URLs and fingerprint hashes. The existing local feedback export still includes caption context. Raw server records expire after 31 days. Dated Markdown reports persist until removed.
+
 ## Updating and watching muted
 
 Update the installed script in place in the same browser profile. Its manager name deliberately retains the v5.1.0 suffix so the existing pairing and preferences stay under the same identity. Check the version field or settings header for the actual release. Reinstalling, changing profiles, disconnecting or clearing all script storage can require pairing again. The key is excluded from settings exports.
@@ -178,4 +186,4 @@ Developed for CNBC and financial news viewers on YouTube TV. Optimized for finan
 
 ---
 
-**Current script version**: 5.1.3
+**Current script version**: 5.1.4
