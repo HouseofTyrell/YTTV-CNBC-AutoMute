@@ -20,7 +20,7 @@ The script stores up to 4,096 local hashes of six-word caption fragments for 30 
 2. Open the private file `~/.local/share/yttv/pairing.txt` on the report VM. Copy its contents into **Pair or disconnect overnight reports**. Keep this key out of GitHub, issue reports and settings exports.
 3. Check for **Received by server**. **Send summary now** retries immediately. Enter a blank key to disconnect. Use one active viewing tab per browser profile to avoid overlapping counts or competing uploads.
 
-Version 5.1.2 adds script manual hold and the video element’s muted property at batch creation (1 on, 0 off, -1 for no player). These values cannot show system or tab volume. Each encrypted summary includes sampled playback milliseconds under manual hold, separate Correct and Soft Flag counts, and the combined number of flags while held. Older uploads remain valid with status unknown. Use **Send summary now** for an immediate snapshot.
+Version 5.1.2 adds script manual hold and the video element’s muted property at batch creation (1 on, 0 off, -1 for no player). These values cannot show system or tab volume. Each encrypted summary includes sampled playback milliseconds under manual hold, separate correction and flag-only counts, and the combined number of flags while held. Older uploads remain valid with status unknown. Use **Send summary now** for an immediate snapshot.
 
 Every minute, paired browsers encrypt aggregate durations, prediction changes, matches and flag agreement counts with AES-GCM. Batches also carry an ID and timestamp. Captions, viewing URLs, the key and fingerprint hashes stay in the browser or on the paired devices. Offline retries keep at most 288 batches and expire after 24 hours. Closing the tab may lose the last partial minute.
 
@@ -71,7 +71,8 @@ Alternatively, you can copy the entire script content and create a new userscrip
 | Speaker | Toggle manual mute while detection continues |
 | Gear or Ctrl+Shift+S | Open settings |
 | Ctrl+M | Pause or resume automation. Manual mute remains independent. |
-| Ctrl+Shift+F | Correct the automatic decision and record feedback |
+| Ctrl+Shift+F | Mute ad or Unmute show and record a correction |
+| Alt+Shift+F | Flag only, leaving audio unchanged |
 | Ctrl+Shift+T | Start or stop a tuning session |
 | Ctrl+D | Download saved caption history, if enabled |
 
@@ -89,7 +90,12 @@ The score starts at 50. The default threshold is 65. Strong individual signals c
 
 ## Tuning and privacy
 
-Select **Tuning → Start tuning** for a five-minute session. **Correct** changes the decision, **Soft Flag** records a mistake without changing playback, and **+1 Min** extends the session. Stop to review the summary and optionally add feedback or download JSON. The toolbar hides when the session ends unless pinned.
+Enable **Tuning → Show correction and flag buttons over video** to keep both controls visible during normal viewing. They also appear under General. No timed session is required.
+
+- **Mute ad / Unmute show** records a correction and switches automatic playback. During manual hold or paused automation the button reads **Mark ad / Mark show** and leaves your audio setting in place.
+- **Flag only** records the opposite of the current automatic prediction without changing audio or the ad lock. Hover to see which error will be recorded.
+
+Select **Tuning → Start tuning** for a five-minute diagnostic session. **Stop session** and **+1 Min** appear on the second row only while recording. Stop to review the summary and optionally add feedback or download JSON.
 
 **Use exact caption matches from my corrections** is optional. The script checks the last 200 feedback entries for a matching v5 correction of 32–200 characters, ignoring case and spacing. A prior missed ad adds 20 points. A prior false mute subtracts 20 and can confirm program content. Explicit player ad markers still win. Clear the feedback log to forget these examples.
 
@@ -148,7 +154,7 @@ The suite exercises a simulated player and clock. For a live evaluation, compare
 
 ## Troubleshooting
 
-If detection is inactive, check that captions update in YouTube TV with **Hide captions** off. Enable the display to inspect the reason and score. If audio stays muted, check the manual speaker button and native player mute. Use **Correct** when an automatic decision is wrong. Changing the threshold affects both missed ads and false mutes.
+If detection is inactive, check that captions update in YouTube TV with **Hide captions** off. Enable the display to inspect the reason and score. If audio stays muted, check the manual speaker button and native player mute. Use the correction button when an automatic decision is wrong. Changing the threshold affects both missed ads and false mutes.
 
 ## License
 
@@ -168,4 +174,4 @@ Developed for CNBC and financial news viewers on YouTube TV. Optimized for finan
 
 ---
 
-**Current script version**: 5.1.2
+**Current script version**: 5.1.3
