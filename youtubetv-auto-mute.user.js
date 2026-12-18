@@ -2,7 +2,7 @@
 // @name         YTTV Auto-Mute (v5.1.0)
 // @namespace    http://tampermonkey.net/
 // @description  Mute YouTube TV commercial breaks using captions and player signals. Includes optional start muted and local diagnostics.
-// @version      5.2.0
+// @version      5.3.0
 // @updateURL    https://raw.githubusercontent.com/HouseofTyrell/YTTV-CNBC-AutoMute/main/youtubetv-auto-mute.user.js
 // @downloadURL  https://raw.githubusercontent.com/HouseofTyrell/YTTV-CNBC-AutoMute/main/youtubetv-auto-mute.user.js
 // @match        https://tv.youtube.com/watch/*
@@ -390,7 +390,7 @@
       }
       this.lastCcSeenMs = this.lastTickMs = this.captionReturnBoostUntil = 0;
       this.lastChange = Date.now();
-      this.autoMuted = false;
+      this.autoMuted = this.baseMuted = false;
       this.phase = 'program';
       this.lastProgramGoodMs = 0;
       this.lastStrongProgramMs = 0;
@@ -726,7 +726,7 @@
     const has = name => signals.some(s => s.source === name);
     const finish = (shouldMute, reason, phase) => {
       state.phase = phase;
-      state.autoMuted = shouldMute;
+      state.baseMuted = shouldMute;
       if (!shouldMute) state.graceUntil = state.returnVote = 0;
       return {shouldMute, reason, phase};
     };
@@ -754,10 +754,10 @@
     }
     if (unavailable) {
       // Only established ad evidence sets graceUntil. Caption outages never renew it.
-      if (state.autoMuted && t < state.adLockUntil) return finish(true, 'AD_LOCK', 'commercial');
+      if (state.baseMuted && t < state.adLockUntil) return finish(true, 'AD_LOCK', 'commercial');
       clearVotes();
       state.returnVote = 0;
-      if (modern && state.autoMuted && t < state.graceUntil) {
+      if (modern && state.baseMuted && t < state.graceUntil) {
         return finish(true, 'CC_EXTENSION', 'commercial');
       }
       return finish(false, 'CC_UNAVAILABLE', 'program');
@@ -788,7 +788,7 @@
         !has('ctaDetected') && !has('adContext') && !has('brandDetected')) return program('anchorOrSpeaker');
     if (high && (fresh || loss || has('captionGapReturn') || has('captionBottomed'))) {
       clearVotes();
-      if ((fresh && (explicit || confidence >= 82)) || (loss && !state.autoMuted)) {
+      if ((fresh && (explicit || confidence >= 82)) || (loss && !state.baseMuted)) {
         if (loss && !fresh) state.adLockUntil = t + S.minAdLockMs;
         else lockAd();
       } else if (fresh && lock && ['ctaDetected','adContext','brandDetected','urlOrPhone'].some(has)) {
@@ -809,7 +809,7 @@
       state.adLockUntil = 0;
       return finish(false, 'PROGRAM_QUORUM_MET', 'program');
     }
-    if (state.autoMuted && (lock || high || (state.programQuorumCount && strong) ||
+    if (state.baseMuted && (lock || high || (state.programQuorumCount && strong) ||
         (confidence > WEIGHT.BASE && confidence >= threshold - 10))) {
       return finish(true, lock ? 'AD_LOCK' : 'CHECKING_RETURN', strong ? 'suspected return' : 'commercial');
     }
@@ -820,8 +820,9 @@
 
   // Each candidate keeps separate decision history. Only production calls setMuted.
   const holdLimits = {breakHold:6000, hold15:15000, hold30:30000};
-  const modes = ['production','aggressive','conservative','adaptive','breakHold','legacy516','hold15','hold30'];
-  const modeLabel = name => name === 'legacy516' ? 'v5.1.6' :
+  const modes = ['production','aggressive','conservative','adaptive','breakHold','legacy516','legacy520','hold30'];
+  const modeLabel = name => name === 'legacy520' ? 'v5.2.0' :
+    name === 'legacy516' ? 'v5.1.6' :
     holdLimits[name] ? 'Break Hold ' + holdLimits[name]/1000 + 's' : name;
   const holdField = (name,key) => name === 'breakHold' ? key : name + key[0].toUpperCase() + key.slice(1);
   // Keep @name, @namespace and pairKey stable across releases. Pairing is separate from preferences.
@@ -891,10 +892,13 @@
   }
   let previousHold = false, previous, candidates, lastSample, matched, lastKeys, lastHit;
   let holds, baseline;
+  function resetHolds() {
+    holds = Object.fromEntries(Object.keys(holdLimits).map(name => [name,{start:null,votes:0,last:null,muted:false}]));
+  }
   function resetShadow() {
     previous = null;
-    holds = Object.fromEntries(Object.keys(holdLimits).map(name => [name,{start:null,votes:0}]));
-    const detector = () => ({adLockUntil:0, autoMuted:false, lastStrongProgramMs:0,
+    resetHolds();
+    const detector = () => ({adLockUntil:0, baseMuted:false, lastStrongProgramMs:0,
       lastProgramGoodMs:0, lastCaptionLossEndMs:0, programVotes:0, programQuorumCount:0});
     baseline = detector();
     candidates = modes.slice(1,4).map(detector);
@@ -927,10 +931,15 @@
     }
     NS.btnContainer.style.display = S.showTuningUI || State.tuningActive || seconds ? 'flex' : 'none';
   }
-  // Mirror production entry exactly. Only simulate a different release.
-  function breakHold(name, base, signals, newLine, now, continuous) {
+  // All three holds start from the same unmodified v5.2 decision.
+  // Track continuity here so production also works with shadow collection disabled.
+  function breakHold(name, base, signals, newLine, now) {
     const h = holds[name], limit = holdLimits[name];
-    const count = (key,n) => add(holdField(name,key),n);
+    const continuous = h.last !== null && now >= h.last && now-h.last <= Math.max(2500,S.intervalMs*2);
+    const wasMuted = h.muted;
+    h.last = now;
+    h.muted = base.mute;
+    const count = (key,n) => { if (S.shadowMode) add(holdField(name,key),n); };
     if (!continuous) { h.start = null; h.votes = 0; return base; }
     const elapsed = h.start === null ? 0 : now - h.start;
     if (base.mute) {
@@ -939,7 +948,7 @@
       h.votes = 0;
       return base;
     }
-    if (!previous[0] && h.start === null) return base;
+    if (!wasMuted && h.start === null) return base;
     h.start ??= now;
     const has = key => signals.some(s=>s.source===key);
     const clearReturn = ['returnFromBreak','correction','PROGRAM_QUORUM_MET'].includes(base.reason);
@@ -957,9 +966,8 @@
     }
     return {...base,mute:true,reason:'HOLD_WAIT',lock:Math.ceil((limit-elapsed)/1000),votes:h.votes};
   }
-  function shadowSample(text, signals, confidence, fresh, newLine, unavailable, automatic, playerAd, mild, oldFrame={signals,confidence}) {
+  function shadowSample(text, signals, confidence, fresh, newLine, unavailable, automatic, playerAd, mild, oldFrame={signals,confidence}, production, now=Date.now()) {
     if (!S.shadowMode) return;
-    const now = Date.now();
     if (fresh) {
       lastKeys = tokens(text);
       matched = lastKeys.filter(k => {
@@ -977,8 +985,8 @@
       if (playerAd || corroborated) remember(lastKeys,'player');
     }
     if (!text || unavailable) matched = false;
-    const predictions = [automatic.shouldMute];
-    const rows = {production:modeRecord(automatic,confidence,S.confidenceThreshold,State,0,now)};
+    const legacy520 = modeRecord(automatic,confidence,S.confidenceThreshold,State,0,now);
+    const rows = {production:production || legacy520, legacy520};
     for (const [i,state] of candidates.entries()) {
       const threshold = Math.max(1, Math.min(100,S.confidenceThreshold + [-5,5,0][i]));
       state.lastCaptionLossEndMs = State.lastCaptionLossEndMs;
@@ -986,7 +994,6 @@
       const score = mild && !bonus ?
         Math.min(confidence, threshold-1) : Math.min(100,confidence+bonus);
       const choice = decide(score,signals,fresh,newLine,unavailable,state,threshold);
-      predictions.push(choice.shouldMute);
       rows[modes[i+1]] = modeRecord(choice,score,threshold,state,bonus,now);
     }
     const dt = now-lastSample;
@@ -995,9 +1002,9 @@
     const oldChoice = decide(oldFrame.confidence,oldFrame.signals,fresh,newLine,unavailable,
       baseline,S.confidenceThreshold,false);
     rows.legacy516 = modeRecord(oldChoice,oldFrame.confidence,S.confidenceThreshold,baseline,0,now);
-    for (const name of Object.keys(holdLimits))
-      rows[name] = breakHold(name, rows.production, signals, newLine, now, continuous);
-    for (const name of modes.slice(predictions.length)) predictions.push(rows[name].mute);
+    for (const name of ['breakHold','hold30'])
+      rows[name] = breakHold(name, legacy520, signals, newLine, now);
+    const predictions = modes.map(name => rows[name].mute);
     if (continuous) {
       const active = Math.max(0, Math.min(now,activeUntil)-Math.max(lastSample,activeFrom));
       add('activeMs',active);
@@ -1075,7 +1082,7 @@
       's observed · ' + totals.matches + ' repeat hits · ' + totals.flags + ' flags\n' +
       'Manual hold ' + (State.manualMuteActive ? 'on' : 'off') + ' · ' +
       Math.round(totals.manualMs/1000) + 's held · ' + totals.manualFlags + ' flags while held\n' +
-      Object.keys(holdLimits).map(name => modeLabel(name)+' · '+totals[holdField(name,'bridged')]+
+      Object.keys(holdLimits).map(name => modeLabel(name)+(name==='hold15'?' (production)':'')+' · '+totals[holdField(name,'bridged')]+
         ' gaps bridged · '+totals[holdField(name,'delayed')]+' delayed releases · '+
         (totals[holdField(name,'delayMs')]/1000).toFixed(1)+'s total delay').join('\n')+'\n' +
       modes.map(n=>modeLabel(n)+'   '+ Math.round(totals[n+'Muted']/1000)+'s predicted mute · '+
@@ -1438,7 +1445,7 @@
       _passiveFlushTimer = null;
       if (!clearing && _passiveDirty) {
         kvSet(PASSIVE_LOG_KEY, State.passiveLog);
-        kvSet(PASSIVE_META_KEY, { sessionStart: State.passiveSessionStart, version: '5.2.0' });
+        kvSet(PASSIVE_META_KEY, { sessionStart: State.passiveSessionStart, version: '5.3.0' });
         _passiveDirty = false;
       }
     }, 10000);
@@ -1459,7 +1466,7 @@
       .filter(r => r.event === 'boundary')
       .map(r => ({ type: r.type, t: r.t, trigger: r.trigger }));
     const report = {
-      version: '5.2.0',
+      version: '5.3.0',
       format: 'passive_log',
       sessionStart: new Date(State.passiveSessionStart).toISOString(),
       savedAt: new Date().toISOString(),
@@ -1477,7 +1484,7 @@
     const pad = n => String(n).padStart(2, '0');
     const d = new Date(State.passiveSessionStart);
     const n = new Date();
-    const name = `yttp_passive_${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}-${pad(n.getHours())}${pad(n.getMinutes())}_v5.2.0.json`;
+    const name = `yttp_passive_${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}-${pad(n.getHours())}${pad(n.getMinutes())}_v5.3.0.json`;
     downloadText(name, JSON.stringify(report, null, 2));
     log('Passive log auto-saved:', name, `(${State.passiveLog.length} entries)`);
   }
@@ -1558,7 +1565,8 @@
     // Only repair a hard mute we own during a confirmed ad lock.
     if (a.hard && !a.frame && !v.muted && v === State.videoRef &&
         State.enabled && !State.manualMuteActive && State.autoMuted && State.lastMuteState &&
-        (Date.now() < State.adLockUntil || State.phase === 'commercial' && Date.now() < State.graceUntil) && Date.now() >= State.manualOverrideUntil &&
+        (Date.now() < State.adLockUntil || (State.phase === 'commercial' && Date.now() < State.graceUntil) ||
+          (holds.hold15.start !== null && Date.now() < holds.hold15.start + holdLimits.hold15)) && Date.now() >= State.manualOverrideUntil &&
         Date.now() >= nativeIntentUntil) {
       a.expected = a.volume = v.volume;
       v.muted = true;
@@ -1744,8 +1752,8 @@
         if (prior?.url === location.href && Date.now() - prior.t < 300000) {
           State.adLockUntil = Date.now() + Math.min(30000, S.minAdLockMs);
           baseline.adLockUntil = State.adLockUntil;
-          baseline.autoMuted = true;
-          State.autoMuted = true;
+          baseline.baseMuted = true;
+          State.autoMuted = State.baseMuted = true;
         }
       } catch {}
     }
@@ -1899,9 +1907,16 @@
     State.currentConfidence = confidence;
 
     // Decide mute state
-    const automatic = decide(confidence, signals, fresh, newLine, unavailable);
+    // Keep the release delay out of the detector's lock, votes and next decision.
+    const base = decide(confidence, signals, fresh, newLine, unavailable);
+    const record = modeRecord(base,confidence,S.confidenceThreshold,State,0,t);
+    const production = breakHold('hold15',record,signals,newLine,t);
+    State.autoMuted = production.mute;
+    if (production.mute && !base.shouldMute) State.phase = 'suspected return';
+    const automatic = production === record ? base :
+      {shouldMute:production.mute, reason:production.reason, phase:State.phase};
     try {
-      shadowSample(ccText, signals, confidence, fresh, newLine, unavailable, automatic, domAdShowing, allMild, oldFrame);
+      shadowSample(ccText, signals, confidence, fresh, newLine, unavailable, base, domAdShowing, allMild, oldFrame, production, t);
     } catch (error) { log('Shadow sample skipped',error); }
     passiveBoundaryCheck(confidence, automatic, signals);
     if (fresh && automatic.reason === 'PROGRAM_CONFIRMED') State.correctionMuteUntil=0;
@@ -1951,11 +1966,12 @@
     if (State.tuningActive && Date.now() >= State.tuningEndMs) endTuningSession();
     const {video,captionWindow}=detectNodes();
     bindPlayer(video, captionWindow);
-    if (!video) { previous = null; updateHUDText('Waiting for player…',0,[],false); return; }
+    if (!video) { previous = null; if (holds.hold15.last !== null) resetHolds(); updateHUDText('Waiting for player…',0,[],false); return; }
     if (State.manualMuteActive) holdManualMute(video);
     else reconcileAudio();
     if (video.paused || video.seeking || video.readyState < 2) {
       previous = null;
+      if (holds.hold15.last !== null) resetHolds();
       State.lastCcSeenMs = State.noCcConsec = 0;
       State.lastChange = Date.now();
       setMuted(video, State.manualMuteActive || (State.enabled && State.autoMuted && Date.now() >= State.manualOverrideUntil),
@@ -2197,10 +2213,12 @@
     });
 
     if(video){
+      resetHolds();
+      State.autoMuted = !wasMuted;
       if(wasMuted){
         State.correctionMuteUntil=0;
         for (const detector of [State,...candidates,baseline]) {
-          detector.autoMuted = false;
+          detector.baseMuted = false;
           detector.adLockUntil = detector.graceUntil = detector.returnVote = 0;
           detector.programQuorumCount = S.programQuorumLines;
         }
@@ -2213,10 +2231,10 @@
         for (const detector of [State,...candidates]) {
           detector.adLockUntil = now + Math.max(90000,S.minAdLockMs);
           detector.graceUntil = detector.adLockUntil + 15000;
-          detector.autoMuted = true;
+          detector.baseMuted = true;
           detector.programVotes = detector.programQuorumCount = detector.returnVote = 0;
         }
-        baseline.autoMuted = true;
+        baseline.baseMuted = true;
         baseline.adLockUntil = now + S.minAdLockMs;
         baseline.programVotes = baseline.programQuorumCount = 0;
 
@@ -2379,7 +2397,7 @@
     const flags = State.tuningFlags;
     const mutedCount = snaps.filter(s => s.autoMuted).length;
     const report = {
-      version: '5.2.0',
+      version: '5.3.0',
       reportType: 'tuning_session',
       sessionId: 'tuning-' + new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19),
       startTime: new Date(State.tuningStartMs).toISOString(),
@@ -2603,7 +2621,7 @@
 
     panel.innerHTML = _html(`
       <div style="display:flex;align-items:center;gap:8px;padding:10px 12px;border-bottom:1px solid #333;">
-        <div style="font-weight:600;font-size:14px;">YTTV Auto-Mute v5.2.0 — Settings</div>
+        <div style="font-weight:600;font-size:14px;">YTTV Auto-Mute v5.3.0 — Settings</div>
         <div style="margin-left:auto;display:flex;gap:8px;">
           <button id="yttp-save" style="${btnS}">Save & Apply</button>
           <button id="yttp-close" style="${btnS};background:#444">Close</button>
@@ -2747,7 +2765,7 @@
       State.passiveSessionStart = Date.now();
       State.passiveLog = [];
     }
-    passiveEvent('session_start', { version: '5.2.0', url: location.href });
+    passiveEvent('session_start', { version: '5.3.0', url: location.href });
     schedulePassiveFlush();
   }
   startPassiveSaveTimer();
@@ -2756,7 +2774,7 @@
   window.addEventListener('beforeunload', () => {
     if (clearing) return;
     try {
-      if (State.enabled && State.autoMuted && Date.now() >= State.manualOverrideUntil)
+      if (State.enabled && State.baseMuted && Date.now() >= State.manualOverrideUntil)
         sessionStorage.setItem(MUTE_PERSIST_KEY, JSON.stringify({url:location.href, t:Date.now()}));
       else sessionStorage.removeItem(MUTE_PERSIST_KEY);
     } catch {}
@@ -2764,9 +2782,9 @@
     if (S.passiveLogging) {
       passiveEvent('session_end');
       kvSet(PASSIVE_LOG_KEY, State.passiveLog);
-      kvSet(PASSIVE_META_KEY, { sessionStart: State.passiveSessionStart, version: '5.2.0' });
+      kvSet(PASSIVE_META_KEY, { sessionStart: State.passiveSessionStart, version: '5.3.0' });
       passiveAutoSave();
     }
   });
-  log('Booted v5.2.0',{signals:SignalCollector.signals.length,phraseCategories:Object.keys(PhraseIndex.lists).length,confidenceThreshold:S.confidenceThreshold,hideCaptions:S.hideCaptions,confidenceMeter:S.showConfidenceMeter,hudSlider:S.showHudSlider});
+  log('Booted v5.3.0',{signals:SignalCollector.signals.length,phraseCategories:Object.keys(PhraseIndex.lists).length,confidenceThreshold:S.confidenceThreshold,hideCaptions:S.hideCaptions,confidenceMeter:S.showConfidenceMeter,hudSlider:S.showHudSlider});
 })();
