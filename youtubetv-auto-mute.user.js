@@ -2,7 +2,7 @@
 // @name         YTTV Auto-Mute (v5.1.0)
 // @namespace    http://tampermonkey.net/
 // @description  Mute YouTube TV commercial breaks using captions and player signals. Includes optional start muted and local diagnostics.
-// @version      5.1.6
+// @version      5.2.0
 // @updateURL    https://raw.githubusercontent.com/HouseofTyrell/YTTV-CNBC-AutoMute/main/youtubetv-auto-mute.user.js
 // @downloadURL  https://raw.githubusercontent.com/HouseofTyrell/YTTV-CNBC-AutoMute/main/youtubetv-auto-mute.user.js
 // @match        https://tv.youtube.com/watch/*
@@ -394,7 +394,7 @@
       this.phase = 'program';
       this.lastProgramGoodMs = 0;
       this.lastStrongProgramMs = 0;
-      this.adLockUntil = 0;
+      this.adLockUntil = this.graceUntil = this.returnVote = 0;
       this.programVotes = 0;
       this.correctionMuteUntil = this.manualOverrideUntil = 0;
       this.noCcConsec = 0;
@@ -551,7 +551,7 @@
     const match = PhraseIndex.match('brand', text);
     if (!match) return null;
     if (env.guestIntroDetected) return null;
-    const w = (State.adLockUntil > Date.now()) ? WEIGHT.BRAND_DETECTED : Math.round(WEIGHT.BRAND_DETECTED * 0.3);
+    const w = (env.detector.adLockUntil > Date.now()) ? WEIGHT.BRAND_DETECTED : Math.round(WEIGHT.BRAND_DETECTED * 0.3);
     return { weight: w, label: 'Brand detected', match };
   });
 
@@ -586,12 +586,12 @@
     if (f.capsRatio > 0.95 && !(_hist.length >= 3 && _avgCaps > 0.85)) { w += WEIGHT.CAPS_HEAVY; parts.push('caps'); }
     if (f.punctDensity > 0.05) { w += WEIGHT.PUNCT_HEAVY; parts.push('punct'); }
     // Suppress price signal on financial news — dollar amounts are normal on CNBC
-    const recentProgram = State.lastStrongProgramMs && (Date.now() - State.lastStrongProgramMs < 90000);
+    const recentProgram = env.detector.lastStrongProgramMs && (Date.now() - env.detector.lastStrongProgramMs < 90000);
     if (f.priceCount > 0) {
       if (!recentProgram) { w += f.priceCount * WEIGHT.PRICE_MENTION; parts.push('price'); }
     }
     // Cap total textFeatures weight during confirmed program content
-    if ((recentProgram || State.programQuorumCount > 0) && w > 12) { w = 12; parts.push('dampened'); }
+    if ((recentProgram || env.detector.programQuorumCount > 0) && w > 12) { w = 12; parts.push('dampened'); }
     return w > 0 ? { weight: w, label: 'Text features: ' + parts.join('+'), match: parts.join('+') } : null;
   });
 
@@ -706,33 +706,42 @@
   });
 
   /* ---------- CONFIDENCE SCORER ---------- */
-  function calculateConfidence(signalResults) {
+  function calculateConfidence(signalResults, detector) {
     let score = WEIGHT.BASE;
     for (const signal of signalResults) {
       score += signal.weight;
     }
-    if (State.adLockUntil > Date.now()) {
-      const lockRemaining = State.adLockUntil - Date.now();
+    if (detector.adLockUntil > Date.now()) {
+      const lockRemaining = detector.adLockUntil - Date.now();
       const dynamicFloor = WEIGHT.BASE + (WEIGHT.LOCK_FLOOR - WEIGHT.BASE) * Math.min(1, lockRemaining / S.minAdLockMs);
       if (score < dynamicFloor) score = dynamicFloor;
     }
-    score -= State.programQuorumCount * WEIGHT.QUORUM_REDUCTION_PER;
+    score -= detector.programQuorumCount * WEIGHT.QUORUM_REDUCTION_PER;
     return Math.max(0, Math.min(100, Math.round(score)));
   }
 
   /* ---------- DECISION ENGINE ---------- */
-  function decide(confidence, signals, fresh, newLine, unavailable, state=State, threshold=S.confidenceThreshold) {
+  function decide(confidence, signals, fresh, newLine, unavailable, state=State, threshold=S.confidenceThreshold, modern=true) {
     const t = Date.now();
     const has = name => signals.some(s => s.source === name);
     const finish = (shouldMute, reason, phase) => {
       state.phase = phase;
       state.autoMuted = shouldMute;
+      if (!shouldMute) state.graceUntil = state.returnVote = 0;
       return {shouldMute, reason, phase};
     };
     function clearVotes() {
       state.programVotes = state.programQuorumCount = state.lastProgramGoodMs = 0;
     }
+    function lockAd() {
+      // An automatic cue cannot shorten a user-confirmed break.
+      const until = t + S.minAdLockMs;
+      state.adLockUntil = modern ? Math.max(state.adLockUntil, until) : until;
+      if (modern && S.minAdLockMs) state.graceUntil = Math.max(state.graceUntil || 0, until + 15000);
+      state.returnVote = 0;
+    }
     function program(trigger) {
+      state.returnVote = state.graceUntil = 0;
       state.adLockUntil = 0;
       state.lastStrongProgramMs = t;
       clearVotes();
@@ -740,37 +749,54 @@
     }
     if (has('domAdShowing')) {
       clearVotes();
-      state.adLockUntil = t + S.minAdLockMs;
+      lockAd();
       return finish(true, 'PLAYER_AD', 'commercial');
     }
     if (unavailable) {
+      // Only established ad evidence sets graceUntil. Caption outages never renew it.
       if (state.autoMuted && t < state.adLockUntil) return finish(true, 'AD_LOCK', 'commercial');
       clearVotes();
+      state.returnVote = 0;
+      if (modern && state.autoMuted && t < state.graceUntil) {
+        return finish(true, 'CC_EXTENSION', 'commercial');
+      }
       return finish(false, 'CC_UNAVAILABLE', 'program');
     }
-    if (has('returnFromBreak') && !has('breakCue')) return program('returnFromBreak');
+    const guarded = modern && t < state.adLockUntil;
+    if ((!guarded || fresh) && has('returnFromBreak') && !has('breakCue')) return program('returnFromBreak');
     const explicit = has('breakCue') || has('hardPhrase');
     const anchor = has('anchorName') || has('speakerMarker');
     const allow = !has('correction') && has('programAllow') && !explicit && !has('brandDetected') &&
       !has('testimonialAd') && !has('captionBottomed') &&
       (!state.lastCaptionLossEndMs || t - state.lastCaptionLossEndMs >= 30000 || anchor);
-    if (allow) return program('programAllow');
-    if (!explicit && signals.some(s => s.source === 'correction' && s.weight < 0)) return program('correction');
+    if (!guarded && allow) return program('programAllow');
+    if ((!guarded || fresh) && !explicit && signals.some(s => s.source === 'correction' && s.weight < 0)) return program('correction');
     const high = confidence >= threshold;
     const loss = has('captionLoss');
     const lock = t < state.adLockUntil;
     const strong = signals.some(s => s.weight <= -12 && s.source !== 'programAllow');
-    if (fresh && !explicit && !high && lock && anchor &&
+    if (guarded && fresh) {
+      const conflict = explicit || ['ctaDetected','brandDetected','adContext','urlOrPhone',
+        'testimonialAd','offerDetected','correction','captionBottomed'].some(has);
+      const cues = [allow, has('anchorName'), has('speakerMarker'), has('segmentName'), has('guestIntro')].filter(Boolean).length;
+      if (conflict || !cues) state.returnVote = 0;
+      else if (cues >= 2 || (newLine && state.returnVote && t - state.returnVote <= 8000))
+        return program('corroborated');
+      else if (newLine) state.returnVote = t;
+    }
+    if (!modern && fresh && !explicit && !high && lock && anchor &&
         !has('ctaDetected') && !has('adContext') && !has('brandDetected')) return program('anchorOrSpeaker');
     if (high && (fresh || loss || has('captionGapReturn') || has('captionBottomed'))) {
       clearVotes();
       if ((fresh && (explicit || confidence >= 82)) || (loss && !state.autoMuted)) {
-        state.adLockUntil = t + S.minAdLockMs;
+        if (loss && !fresh) state.adLockUntil = t + S.minAdLockMs;
+        else lockAd();
       } else if (fresh && lock && ['ctaDetected','adContext','brandDetected','urlOrPhone'].some(has)) {
         state.adLockUntil = Math.max(state.adLockUntil, t + Math.min(15000, S.minAdLockMs));
       }
       return finish(true, 'CONFIDENCE_HIGH', 'commercial');
     }
+    if (guarded) return finish(true, 'AD_LOCK', 'commercial');
     if (loss || t - state.lastStrongProgramMs > 15000) clearVotes();
     if (newLine && strong && !explicit && !high) {
       state.lastStrongProgramMs = t;
@@ -793,8 +819,11 @@
 
 
   // Each candidate keeps separate decision history. Only production calls setMuted.
-  const modes = ['production','aggressive','conservative','adaptive','breakHold'];
-  const modeLabel = name => name === 'breakHold' ? 'Break Hold' : name;
+  const holdLimits = {breakHold:6000, hold15:15000, hold30:30000};
+  const modes = ['production','aggressive','conservative','adaptive','breakHold','legacy516','hold15','hold30'];
+  const modeLabel = name => name === 'legacy516' ? 'v5.1.6' :
+    holdLimits[name] ? 'Break Hold ' + holdLimits[name]/1000 + 's' : name;
+  const holdField = (name,key) => name === 'breakHold' ? key : name + key[0].toUpperCase() + key.slice(1);
   // Keep @name, @namespace and pairKey stable across releases. Pairing is separate from preferences.
   const fpKey = 'yttv_fingerprints_1', pairKey = 'yttv_pair_1';
   const queueKey = 'yttv_outbox_1';
@@ -842,7 +871,9 @@
     dirty = false;
   }
   function emptyMetrics() {
-    const m = {bridged:0, delayed:0, delayMs:0, activeMs:0, watched:0, matches:0, flags:0, manualMs:0, corrections:0, softFlags:0, manualFlags:0};
+    const m = {activeMs:0, watched:0, matches:0, flags:0, manualMs:0, corrections:0, softFlags:0, manualFlags:0};
+    for (const name of Object.keys(holdLimits))
+      for (const key of ['bridged','delayed','delayMs']) m[holdField(name,key)] = 0;
     for (const name of modes) for (const suffix of ['Muted','Diff','Changes','Correct','ActiveMuted','ActiveDiff']) m[name+suffix]=0;
     return m;
   }
@@ -856,15 +887,17 @@
   let lastEvaluation = null, pendingFlags = [];
   function modeRecord(decision, score, threshold, state, bonus, now) {
     return {mute:decision.shouldMute, score, threshold, reason:decision.trigger || decision.reason,
-      bonus, lock:Math.max(0, Math.ceil((state.adLockUntil-now)/1000)), votes:state.programVotes};
+      bonus, lock:Math.max(0, Math.ceil(((decision.reason === 'CC_EXTENSION' ? state.graceUntil : state.adLockUntil)-Math.max(now,Date.now()))/1000)), votes:state.programVotes};
   }
   let previousHold = false, previous, candidates, lastSample, matched, lastKeys, lastHit;
-  let holdStart = null, holdVotes = 0;
+  let holds, baseline;
   function resetShadow() {
     previous = null;
-    holdStart = null; holdVotes = 0;
-    candidates = modes.slice(1,-1).map(() => ({adLockUntil:0, autoMuted:false, lastStrongProgramMs:0,
-      lastProgramGoodMs:0, lastCaptionLossEndMs:0, programVotes:0, programQuorumCount:0}));
+    holds = Object.fromEntries(Object.keys(holdLimits).map(name => [name,{start:null,votes:0}]));
+    const detector = () => ({adLockUntil:0, autoMuted:false, lastStrongProgramMs:0,
+      lastProgramGoodMs:0, lastCaptionLossEndMs:0, programVotes:0, programQuorumCount:0});
+    baseline = detector();
+    candidates = modes.slice(1,4).map(detector);
     matched = false;
     lastKeys = [];
     lastSample = lastHit = 0;
@@ -895,34 +928,36 @@
     NS.btnContainer.style.display = S.showTuningUI || State.tuningActive || seconds ? 'flex' : 'none';
   }
   // Mirror production entry exactly. Only simulate a different release.
-  function breakHold(base, signals, newLine, now, continuous) {
-    if (!continuous) { holdStart = null; holdVotes = 0; return base; }
-    const elapsed = holdStart === null ? 0 : now - holdStart;
+  function breakHold(name, base, signals, newLine, now, continuous) {
+    const h = holds[name], limit = holdLimits[name];
+    const count = (key,n) => add(holdField(name,key),n);
+    if (!continuous) { h.start = null; h.votes = 0; return base; }
+    const elapsed = h.start === null ? 0 : now - h.start;
     if (base.mute) {
-      if (holdStart !== null && elapsed < 6000) add('bridged');
-      holdStart = null;
-      holdVotes = 0;
+      if (h.start !== null && elapsed < limit) count('bridged');
+      h.start = null;
+      h.votes = 0;
       return base;
     }
-    if (!previous[0] && holdStart === null) return base;
-    holdStart ??= now;
+    if (!previous[0] && h.start === null) return base;
+    h.start ??= now;
     const has = key => signals.some(s=>s.source===key);
     const clearReturn = ['returnFromBreak','correction','PROGRAM_QUORUM_MET'].includes(base.reason);
     if (newLine) {
       const program = ['anchorName','speakerMarker','programAllow','segmentName'].some(has);
       const ad = ['hardPhrase','breakCue','ctaDetected','brandDetected','adContext','urlOrPhone'].some(has);
-      holdVotes = program && !ad ? holdVotes + 1 : 0;
+      h.votes = program && !ad ? h.votes + 1 : 0;
     }
-    if (clearReturn || holdVotes >= 2 || elapsed >= 6000) {
-      if (elapsed > 0) { add('delayed'); add('delayMs',elapsed); }
-      const reason = clearReturn ? base.reason : holdVotes >= 2 ? 'HOLD_CONFIRMED' : 'HOLD_TIMEOUT';
-      holdStart = null;
-      holdVotes = 0;
+    if (clearReturn || h.votes >= 2 || elapsed >= limit) {
+      if (elapsed > 0) { count('delayed'); count('delayMs',elapsed); }
+      const reason = clearReturn ? base.reason : h.votes >= 2 ? 'HOLD_CONFIRMED' : 'HOLD_TIMEOUT';
+      h.start = null;
+      h.votes = 0;
       return {...base,reason};
     }
-    return {...base,mute:true,reason:'HOLD_WAIT',lock:Math.ceil((6000-elapsed)/1000),votes:holdVotes};
+    return {...base,mute:true,reason:'HOLD_WAIT',lock:Math.ceil((limit-elapsed)/1000),votes:h.votes};
   }
-  function shadowSample(text, signals, confidence, fresh, newLine, unavailable, automatic, playerAd, mild) {
+  function shadowSample(text, signals, confidence, fresh, newLine, unavailable, automatic, playerAd, mild, oldFrame={signals,confidence}) {
     if (!S.shadowMode) return;
     const now = Date.now();
     if (fresh) {
@@ -956,8 +991,13 @@
     }
     const dt = now-lastSample;
     const continuous = previous && dt >= 0 && dt <= Math.max(2500, S.intervalMs*2);
-    rows.breakHold = breakHold(rows.production, signals, newLine, now, continuous);
-    predictions.push(rows.breakHold.mute);
+    baseline.lastCaptionLossEndMs = State.lastCaptionLossEndMs;
+    const oldChoice = decide(oldFrame.confidence,oldFrame.signals,fresh,newLine,unavailable,
+      baseline,S.confidenceThreshold,false);
+    rows.legacy516 = modeRecord(oldChoice,oldFrame.confidence,S.confidenceThreshold,baseline,0,now);
+    for (const name of Object.keys(holdLimits))
+      rows[name] = breakHold(name, rows.production, signals, newLine, now, continuous);
+    for (const name of modes.slice(predictions.length)) predictions.push(rows[name].mute);
     if (continuous) {
       const active = Math.max(0, Math.min(now,activeUntil)-Math.max(lastSample,activeFrom));
       add('activeMs',active);
@@ -1035,8 +1075,9 @@
       's observed · ' + totals.matches + ' repeat hits · ' + totals.flags + ' flags\n' +
       'Manual hold ' + (State.manualMuteActive ? 'on' : 'off') + ' · ' +
       Math.round(totals.manualMs/1000) + 's held · ' + totals.manualFlags + ' flags while held\n' +
-      'Break Hold · '+totals.bridged+' gaps bridged · '+totals.delayed+' delayed releases · '+
-      (totals.delayMs/1000).toFixed(1)+'s total delay\n' +
+      Object.keys(holdLimits).map(name => modeLabel(name)+' · '+totals[holdField(name,'bridged')]+
+        ' gaps bridged · '+totals[holdField(name,'delayed')]+' delayed releases · '+
+        (totals[holdField(name,'delayMs')]/1000).toFixed(1)+'s total delay').join('\n')+'\n' +
       modes.map(n=>modeLabel(n)+'   '+ Math.round(totals[n+'Muted']/1000)+'s predicted mute · '+
         Math.round(totals[n+'Diff']/1000)+'s different').join('\n') +
       '\n' + (pair ? syncMessage || 'Paired locally · pending upload' : 'Local only');
@@ -1397,7 +1438,7 @@
       _passiveFlushTimer = null;
       if (!clearing && _passiveDirty) {
         kvSet(PASSIVE_LOG_KEY, State.passiveLog);
-        kvSet(PASSIVE_META_KEY, { sessionStart: State.passiveSessionStart, version: '5.1.6' });
+        kvSet(PASSIVE_META_KEY, { sessionStart: State.passiveSessionStart, version: '5.2.0' });
         _passiveDirty = false;
       }
     }, 10000);
@@ -1418,7 +1459,7 @@
       .filter(r => r.event === 'boundary')
       .map(r => ({ type: r.type, t: r.t, trigger: r.trigger }));
     const report = {
-      version: '5.1.6',
+      version: '5.2.0',
       format: 'passive_log',
       sessionStart: new Date(State.passiveSessionStart).toISOString(),
       savedAt: new Date().toISOString(),
@@ -1436,7 +1477,7 @@
     const pad = n => String(n).padStart(2, '0');
     const d = new Date(State.passiveSessionStart);
     const n = new Date();
-    const name = `yttp_passive_${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}-${pad(n.getHours())}${pad(n.getMinutes())}_v5.1.6.json`;
+    const name = `yttp_passive_${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}-${pad(n.getHours())}${pad(n.getMinutes())}_v5.2.0.json`;
     downloadText(name, JSON.stringify(report, null, 2));
     log('Passive log auto-saved:', name, `(${State.passiveLog.length} entries)`);
   }
@@ -1517,7 +1558,7 @@
     // Only repair a hard mute we own during a confirmed ad lock.
     if (a.hard && !a.frame && !v.muted && v === State.videoRef &&
         State.enabled && !State.manualMuteActive && State.autoMuted && State.lastMuteState &&
-        Date.now() < State.adLockUntil && Date.now() >= State.manualOverrideUntil &&
+        (Date.now() < State.adLockUntil || State.phase === 'commercial' && Date.now() < State.graceUntil) && Date.now() >= State.manualOverrideUntil &&
         Date.now() >= nativeIntentUntil) {
       a.expected = a.volume = v.volume;
       v.muted = true;
@@ -1702,6 +1743,8 @@
         sessionStorage.removeItem(MUTE_PERSIST_KEY);
         if (prior?.url === location.href && Date.now() - prior.t < 300000) {
           State.adLockUntil = Date.now() + Math.min(30000, S.minAdLockMs);
+          baseline.adLockUntil = State.adLockUntil;
+          baseline.autoMuted = true;
           State.autoMuted = true;
         }
       } catch {}
@@ -1720,6 +1763,88 @@
   function scheduleImmediateCheck(){
     if(!S.fastRecheckRAF || document.hidden) return tick();
     if(State.rafScheduled) return; State.rafScheduled=true; requestAnimationFrame(()=>{State.rafScheduled=false;tick();});
+  }
+
+  // Share observations, but score the previous release using its own lock and program history.
+  function scoreFrame(ccText, inputs, detector, t) {
+    const env = {...inputs, detector};
+    const {captionsExist} = env;
+    // Collect signals from latest line
+    const signalsLatest = SignalCollector.collectAll(ccText || '', env);
+    // Only explicit v5 corrections, never inferred boundaries or older manual-mute flags.
+    if (S.learnCorrections && ccText.length >= 32 && ccText.length <= 200) {
+      const key = ccText.toLowerCase().replace(/\s+/g,' ');
+      const example = _feedbackLog.slice(-200).reverse().find(e => e.correctedCaption === key);
+      if (example) signalsLatest.push({source:'correction', weight:example.wasMuted ? -20 : 20,
+        label:'Prior correction', match:ccText});
+    }
+    // A generic teaser must not cancel a current break cue.
+    if (signalsLatest.some(s => ['breakCue','hardPhrase'].includes(s.source))) {
+      const i = signalsLatest.findIndex(s => s.source === 'programAllow');
+      if (i >= 0) signalsLatest.splice(i, 1);
+    }
+    const confLatest = calculateConfidence(signalsLatest, detector);
+
+    // Also run detection on the full caption window for broader context
+    let signals = signalsLatest, confidence = confLatest;
+    if (captionsExist && State.captionWindow.length >= 2 &&
+        !signalsLatest.some(s => ['correction','breakCue','returnFromBreak','hardPhrase','programAllow','anchorName','speakerMarker'].includes(s.source))) {
+      const windowText = State.captionWindow.join(' ');
+      const winFeatures = TextAnalyzer.analyze(windowText);
+      const envWindow = { ...env, textFeatures: winFeatures, imperativeScore: TextAnalyzer.imperativeScore(windowText), conversationalScore: TextAnalyzer.conversationalScore(windowText) };
+      const signalsWindow = SignalCollector.collectAll(windowText, envWindow)
+        .filter(s => !['breakCue','hardPhrase','returnFromBreak','programAllow','anchorName','speakerMarker','caseShift'].includes(s.source));
+      const confWindow = calculateConfidence(signalsWindow, detector);
+      // Use whichever has higher absolute deviation from neutral (50)
+      if (Math.abs(confWindow - 50) > Math.abs(confLatest - 50)) {
+        signals = signalsWindow;
+        confidence = confWindow;
+      }
+    }
+
+    // Unified caseShift(program) dampening — tiers based on captionLoss, corroboration, ad signals
+    const csIdx = signals.findIndex(s => s.source === 'caseShift' && s.weight < 0);
+    if (csIdx !== -1) {
+      const hasAdSignal = signals.some(s => s.source === 'adContext' || s.source === 'ctaDetected');
+      const hasCorroboration = signals.some(s => s.source === 'speakerMarker' || s.source === 'anchorName');
+      const postCaptionLoss = State.lastCaptionLossEndMs > 0 && (t - State.lastCaptionLossEndMs < 15000);
+
+      let newWeight = signals[csIdx].weight; // starts at -28
+      let reason = '';
+
+      if (postCaptionLoss && !hasCorroboration) {
+        newWeight = 0;
+        reason = 'suppressed (post-captionLoss)';
+      } else if (!postCaptionLoss && !hasCorroboration && hasAdSignal) {
+        newWeight = Math.round(WEIGHT.CASE_SHIFT_PROGRAM / 4); // -7
+        reason = 'dampened (no corroboration + ad signal)';
+      } else if (!postCaptionLoss && hasAdSignal) {
+        newWeight = Math.round(WEIGHT.CASE_SHIFT_PROGRAM / 2); // -14
+        reason = 'dampened (ad signal)';
+      } else if (!postCaptionLoss && !hasCorroboration) {
+        newWeight = Math.round(WEIGHT.CASE_SHIFT_PROGRAM / 2); // -14
+        reason = 'dampened (no corroboration)';
+      }
+      // else: full weight (postCaptionLoss + corroboration, or !postCaptionLoss + corroboration + !adSignal)
+
+      if (newWeight !== signals[csIdx].weight) {
+        signals[csIdx] = { ...signals[csIdx], weight: newWeight, label: signals[csIdx].label + ' (' + reason + ')' };
+        confidence = calculateConfidence(signals, detector);
+      }
+    }
+
+    // Mild signal gate: prevent mild-only signals from crossing threshold
+    const MILD_SOURCES = new Set(['captionBottomed', 'shortPunchyLines', 'captionGapReturn']);
+    const positiveSignals = signals.filter(s => s.weight > 0);
+    const allMild = positiveSignals.length > 0 && positiveSignals.every(s =>
+      MILD_SOURCES.has(s.source) || (s.source === 'textFeatures' && s.weight <= 10)
+    );
+    if (allMild && confidence >= S.confidenceThreshold && !(t < detector.adLockUntil)) {
+      confidence = S.confidenceThreshold - 1;
+      signals.push({ source: 'mildGate', weight: 0, label: 'Mild gate active', match: null });
+    }
+
+    return {signals, confidence, allMild};
   }
 
   function evaluate(video, ccText, captionsExist, captionsBottomed, fresh, newLine) {
@@ -1760,80 +1885,11 @@
     const domAdShowing = !!video.closest('.html5-video-player.ad-showing');
     const env = { unavailable, captionsExist, captionsBottomed, noCcMs, textFeatures, imperativeScore, conversationalScore, guestIntroDetected, guestIntroMatch, domAdShowing };
 
-    // Collect signals from latest line
-    const signalsLatest = SignalCollector.collectAll(ccText || '', env);
-    // Only explicit v5 corrections, never inferred boundaries or older manual-mute flags.
-    if (S.learnCorrections && ccText.length >= 32 && ccText.length <= 200) {
-      const key = ccText.toLowerCase().replace(/\s+/g,' ');
-      const example = _feedbackLog.slice(-200).reverse().find(e => e.correctedCaption === key);
-      if (example) signalsLatest.push({source:'correction', weight:example.wasMuted ? -20 : 20,
-        label:'Prior correction', match:ccText});
-    }
-    // A generic teaser must not cancel a current break cue.
-    if (signalsLatest.some(s => ['breakCue','hardPhrase'].includes(s.source))) {
-      const i = signalsLatest.findIndex(s => s.source === 'programAllow');
-      if (i >= 0) signalsLatest.splice(i, 1);
-    }
-    const confLatest = calculateConfidence(signalsLatest);
-
-    // Also run detection on the full caption window for broader context
-    let signals = signalsLatest, confidence = confLatest;
-    if (captionsExist && State.captionWindow.length >= 2 &&
-        !signalsLatest.some(s => ['correction','breakCue','returnFromBreak','hardPhrase','programAllow','anchorName','speakerMarker'].includes(s.source))) {
-      const windowText = State.captionWindow.join(' ');
-      const winFeatures = TextAnalyzer.analyze(windowText);
-      const envWindow = { ...env, textFeatures: winFeatures, imperativeScore: TextAnalyzer.imperativeScore(windowText), conversationalScore: TextAnalyzer.conversationalScore(windowText) };
-      const signalsWindow = SignalCollector.collectAll(windowText, envWindow)
-        .filter(s => !['breakCue','hardPhrase','returnFromBreak','programAllow','anchorName','speakerMarker','caseShift'].includes(s.source));
-      const confWindow = calculateConfidence(signalsWindow);
-      // Use whichever has higher absolute deviation from neutral (50)
-      if (Math.abs(confWindow - 50) > Math.abs(confLatest - 50)) {
-        signals = signalsWindow;
-        confidence = confWindow;
-      }
-    }
-
-    // Unified caseShift(program) dampening — tiers based on captionLoss, corroboration, ad signals
-    const csIdx = signals.findIndex(s => s.source === 'caseShift' && s.weight < 0);
-    if (csIdx !== -1) {
-      const hasAdSignal = signals.some(s => s.source === 'adContext' || s.source === 'ctaDetected');
-      const hasCorroboration = signals.some(s => s.source === 'speakerMarker' || s.source === 'anchorName');
-      const postCaptionLoss = State.lastCaptionLossEndMs > 0 && (t - State.lastCaptionLossEndMs < 15000);
-
-      let newWeight = signals[csIdx].weight; // starts at -28
-      let reason = '';
-
-      if (postCaptionLoss && !hasCorroboration) {
-        newWeight = 0;
-        reason = 'suppressed (post-captionLoss)';
-      } else if (!postCaptionLoss && !hasCorroboration && hasAdSignal) {
-        newWeight = Math.round(WEIGHT.CASE_SHIFT_PROGRAM / 4); // -7
-        reason = 'dampened (no corroboration + ad signal)';
-      } else if (!postCaptionLoss && hasAdSignal) {
-        newWeight = Math.round(WEIGHT.CASE_SHIFT_PROGRAM / 2); // -14
-        reason = 'dampened (ad signal)';
-      } else if (!postCaptionLoss && !hasCorroboration) {
-        newWeight = Math.round(WEIGHT.CASE_SHIFT_PROGRAM / 2); // -14
-        reason = 'dampened (no corroboration)';
-      }
-      // else: full weight (postCaptionLoss + corroboration, or !postCaptionLoss + corroboration + !adSignal)
-
-      if (newWeight !== signals[csIdx].weight) {
-        signals[csIdx] = { ...signals[csIdx], weight: newWeight, label: signals[csIdx].label + ' (' + reason + ')' };
-        confidence = calculateConfidence(signals);
-      }
-    }
-
-    // Mild signal gate: prevent mild-only signals from crossing threshold
-    const MILD_SOURCES = new Set(['captionBottomed', 'shortPunchyLines', 'captionGapReturn']);
-    const positiveSignals = signals.filter(s => s.weight > 0);
-    const allMild = positiveSignals.length > 0 && positiveSignals.every(s =>
-      MILD_SOURCES.has(s.source) || (s.source === 'textFeatures' && s.weight <= 10)
-    );
-    if (allMild && confidence >= S.confidenceThreshold && !(t < State.adLockUntil)) {
-      confidence = S.confidenceThreshold - 1;
-      signals.push({ source: 'mildGate', weight: 0, label: 'Mild gate active', match: null });
-    }
+    const {signals, confidence, allMild} = scoreFrame(ccText, env, State, t);
+    const sameHistory = baseline.adLockUntil === State.adLockUntil &&
+      baseline.programQuorumCount === State.programQuorumCount &&
+      baseline.lastStrongProgramMs === State.lastStrongProgramMs;
+    const oldFrame = S.shadowMode && !sameHistory ? scoreFrame(ccText, env, baseline, t) : undefined;
 
     // Clear stale window on break cue to prevent lingering program phrases
     if (signals.some(s => s.source === 'breakCue')) {
@@ -1845,10 +1901,10 @@
     // Decide mute state
     const automatic = decide(confidence, signals, fresh, newLine, unavailable);
     try {
-      shadowSample(ccText, signals, confidence, fresh, newLine, unavailable, automatic, domAdShowing, allMild);
+      shadowSample(ccText, signals, confidence, fresh, newLine, unavailable, automatic, domAdShowing, allMild, oldFrame);
     } catch (error) { log('Shadow sample skipped',error); }
     passiveBoundaryCheck(confidence, automatic, signals);
-    if (fresh && signals.some(s=>s.source==='returnFromBreak')) State.correctionMuteUntil=0;
+    if (fresh && automatic.reason === 'PROGRAM_CONFIRMED') State.correctionMuteUntil=0;
     const reason = State.manualMuteActive ? 'MANUAL_MUTE' : !State.enabled ? 'DISABLED' :
       t < State.manualOverrideUntil ? 'MANUAL_OVERRIDE' :
       t < State.correctionMuteUntil ? 'FLAG_MUTE' : null;
@@ -2143,18 +2199,27 @@
     if(video){
       if(wasMuted){
         State.correctionMuteUntil=0;
-        State.autoMuted=false;
-        State.adLockUntil=0;
-        State.programQuorumCount=S.programQuorumLines;
+        for (const detector of [State,...candidates,baseline]) {
+          detector.autoMuted = false;
+          detector.adLockUntil = detector.graceUntil = detector.returnVote = 0;
+          detector.programQuorumCount = S.programQuorumLines;
+        }
         State.manualOverrideUntil=Date.now()+S.manualOverrideMs;
         setMuted(video,false,{reason:'FLAG_UNMUTE',match:null,ccSnippet:truncate(cc),noCcMs:Date.now()-State.lastCcSeenMs,confidence:State.currentConfidence,signals:[]});
       }else{
         State.correctionMuteUntil=Date.now()+S.manualOverrideMs;
-        State.autoMuted=true;
         State.manualOverrideUntil=0;
-        State.adLockUntil=Date.now()+S.minAdLockMs;
-        State.programVotes=0;
-        State.programQuorumCount=0;
+        const now = Date.now();
+        for (const detector of [State,...candidates]) {
+          detector.adLockUntil = now + Math.max(90000,S.minAdLockMs);
+          detector.graceUntil = detector.adLockUntil + 15000;
+          detector.autoMuted = true;
+          detector.programVotes = detector.programQuorumCount = detector.returnVote = 0;
+        }
+        baseline.autoMuted = true;
+        baseline.adLockUntil = now + S.minAdLockMs;
+        baseline.programVotes = baseline.programQuorumCount = 0;
+
         setMuted(video,true,{reason:'FLAG_MUTE',match:null,ccSnippet:truncate(cc),noCcMs:Date.now()-State.lastCcSeenMs,confidence:State.currentConfidence,signals:[]});
       }
     }
@@ -2314,7 +2379,7 @@
     const flags = State.tuningFlags;
     const mutedCount = snaps.filter(s => s.autoMuted).length;
     const report = {
-      version: '5.1.6',
+      version: '5.2.0',
       reportType: 'tuning_session',
       sessionId: 'tuning-' + new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19),
       startTime: new Date(State.tuningStartMs).toISOString(),
@@ -2538,7 +2603,7 @@
 
     panel.innerHTML = _html(`
       <div style="display:flex;align-items:center;gap:8px;padding:10px 12px;border-bottom:1px solid #333;">
-        <div style="font-weight:600;font-size:14px;">YTTV Auto-Mute v5.1.6 — Settings</div>
+        <div style="font-weight:600;font-size:14px;">YTTV Auto-Mute v5.2.0 — Settings</div>
         <div style="margin-left:auto;display:flex;gap:8px;">
           <button id="yttp-save" style="${btnS}">Save & Apply</button>
           <button id="yttp-close" style="${btnS};background:#444">Close</button>
@@ -2682,7 +2747,7 @@
       State.passiveSessionStart = Date.now();
       State.passiveLog = [];
     }
-    passiveEvent('session_start', { version: '5.1.6', url: location.href });
+    passiveEvent('session_start', { version: '5.2.0', url: location.href });
     schedulePassiveFlush();
   }
   startPassiveSaveTimer();
@@ -2699,9 +2764,9 @@
     if (S.passiveLogging) {
       passiveEvent('session_end');
       kvSet(PASSIVE_LOG_KEY, State.passiveLog);
-      kvSet(PASSIVE_META_KEY, { sessionStart: State.passiveSessionStart, version: '5.1.6' });
+      kvSet(PASSIVE_META_KEY, { sessionStart: State.passiveSessionStart, version: '5.2.0' });
       passiveAutoSave();
     }
   });
-  log('Booted v5.1.6',{signals:SignalCollector.signals.length,phraseCategories:Object.keys(PhraseIndex.lists).length,confidenceThreshold:S.confidenceThreshold,hideCaptions:S.hideCaptions,confidenceMeter:S.showConfidenceMeter,hudSlider:S.showHudSlider});
+  log('Booted v5.2.0',{signals:SignalCollector.signals.length,phraseCategories:Object.keys(PhraseIndex.lists).length,confidenceThreshold:S.confidenceThreshold,hideCaptions:S.hideCaptions,confidenceMeter:S.showConfidenceMeter,hudSlider:S.showHudSlider});
 })();
