@@ -257,6 +257,10 @@ test('encryption, retry, receipt, no text and no upload before pairing',async t=
   p.ui.muteBtn.click();p.step();
   await w.api.syncShadow(true);
   const next=packets[3].metrics;
+  assert.deepEqual(packets.slice(4).map(p=>p.snapshot.kind),["flag","correction"]);
+  assert.ok(packets[4].snapshot.hold);
+  assert.equal(packets[4].snapshot.override,"manual");
+  assert.ok(!JSON.stringify(packets).includes("and we are back"));
   assert.equal(m.activeTuning,0);assert.equal(next.activeTuning,1);assert.equal(next.activeMs,150);
   assert.equal(next.manualHold,0);assert.equal(next.flags,2);
   assert.equal(next.manualFlags,2);assert.equal(next.softFlags,1);assert.equal(next.corrections,1);
@@ -425,4 +429,55 @@ test('tuning indicator starts and ends observation without recording, flags or a
   assert.equal(p.w.api.totals.flags,0);
   assert.equal(p.s.tuningActive,false);
   assert.equal(p.video.muted,false);
+});
+
+test('two flags retain the original decisions, thresholds and label for each click',t=>{
+  const p=player(t,{confidenceThreshold:60});
+  p.step('back after this');
+  p.ui.flagBtn.click();
+  assert.equal(p.video.muted,false);
+  p.step('and we are back');
+  p.ui.softFlagBtn.click();
+  const [first,second]=p.saved.yttp_feedback_log.map(e=>e.snapshot);
+  assert.equal(first.kind,'correction');
+  assert.equal(first.expected,'show');
+  assert.equal(first.player,1);
+  assert.equal(first.modes.production.mute,true);
+  assert.equal(first.modes.production.reason,'CONFIDENCE_HIGH');
+  assert.equal(first.modes.production.lock,45);
+  assert.equal(first.modes.aggressive.threshold,55);
+  assert.equal(first.modes.conservative.threshold,65);
+  assert.ok(first.signals.some(([key])=>key==='breakCue'));
+  assert.equal(second.expected,'ad');
+  assert.equal(second.modes.production.reason,'returnFromBreak');
+  assert.equal(second.override,'unmute');
+  assert.equal(second.kind,'flag');
+  assert.equal(second.reviewing,true);
+  p.ui.settingsBtn.click();
+  p.d.querySelector('#flagTitle').click();
+  const panel=p.d.querySelector('#flagSnapshots').textContent;
+  assert.match(panel,/labeled show/);
+  assert.match(panel,/labeled ad/);
+  assert.match(panel,/conservative/);
+});
+test('adaptive fingerprint explains a disagreement without leaking text',t=>{
+  const p=player(t);
+  p.step(recurring);p.ui.softFlagBtn.click();
+  p.step('hello');p.step(recurring);p.ui.softFlagBtn.click();
+  const snap=p.saved.yttp_feedback_log.at(-1).snapshot;
+  assert.equal(snap.modes.adaptive.bonus,20);
+  assert.equal(snap.modes.adaptive.mute,true);
+  assert.equal(snap.modes.production.mute,false);
+  assert.ok(!JSON.stringify(snap).includes('bird'));
+});
+test('stale prediction is explicitly unscored',t=>{
+  const p=player(t);
+  p.step('back after this');
+  Object.defineProperty(p.video,'paused',{value:true});
+  p.step(undefined,5000);
+  p.ui.softFlagBtn.click();
+  const snap=p.saved.yttp_feedback_log.at(-1).snapshot;
+  assert.equal(snap.age,-1);
+  assert.equal(Object.keys(snap.modes).length,0);
+  assert.equal(p.w.api.totals.flags,0);
 });
