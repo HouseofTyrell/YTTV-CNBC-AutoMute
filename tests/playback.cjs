@@ -21,7 +21,7 @@ function player(t, options={}, initial={}, restore=false) {
   Object.assign(video,{volume:.4,...initial});
   w.alert=()=>{};
   if (restore) w.sessionStorage.setItem("yttp_mute_persist_v5",JSON.stringify({url:w.location.href,t:time}));
-  w.eval(script.replace(/\}\)\(\);\s*$/, 'window.api={State,NS,tick};})();'));
+  w.eval(script.replace(/\}\)\(\);\s*$/, 'window.api={State,NS,tick,shadowSample,shadowFlag,syncShadow,pairServer,totals,library,get predictions(){return previous}};})();'));
   const {State:s,NS:ui,tick}=w.api;
   function step(line,dt=150) {
     if(line!==undefined) cc.textContent=line;
@@ -163,4 +163,101 @@ for (const ms of [50,150,500]) test('break and return with '+ms+' ms polls',t=>{
   assert.equal(p.video.muted,false);
   p.step(undefined,1000);
   assert.equal(p.video.volume,.4);
+});
+
+const recurring='a tiny green bird quietly rested near the wooden garden fence';
+test('shadow thresholds diverge without changing production audio',t=>{
+  const p=player(t);
+  const sample=p.w.api.shadowSample;
+  sample('hello',[],62,true,true,false,{shouldMute:false},false,false);
+  assert.deepEqual([...p.w.api.predictions],[false,true,false,false]);
+  assert.equal(p.video.muted,false);
+  assert.equal(p.s.adLockUntil,0);
+  sample('other',[],66,true,true,false,{shouldMute:true},false,false);
+  assert.deepEqual([...p.w.api.predictions],[true,true,false,true]);
+});
+test('fingerprints survive punctuation and changed caption boundaries in adaptive mode only',t=>{
+  const p=player(t);
+  p.step(recurring);
+  p.w.api.shadowFlag(recurring,false);
+  assert.ok(p.w.api.library.size>1);
+  p.w.history.pushState({},'', '/watch/next');
+  p.step('green bird quietly rested near the wooden garden fence!');
+  assert.equal(p.w.api.totals.matches,1);
+  assert.equal(p.w.api.predictions[3],true);
+  assert.equal(p.video.muted,false);
+  assert.equal(p.s.autoMuted,false);
+  p.w.api.shadowFlag(recurring,true);
+  p.step('another sentence');
+  p.step(recurring);
+  assert.equal(p.w.api.totals.matches,1);
+});
+test('player labels learn locally and expire after 30 days',t=>{
+  const p=player(t);
+  p.video.parentNode.classList.add('ad-showing');
+  p.step(recurring);
+  assert.ok(p.w.api.library.size>1);
+  assert.equal(p.w.api.totals.matches,0);
+  p.video.parentNode.classList.remove('ad-showing');
+  p.step('hello',31*86400000);
+  p.step(recurring);
+  assert.equal(p.w.api.totals.matches,0);
+});
+test('shadow off disables sampling and learning',t=>{
+  const p=player(t,{shadowMode:false});
+  p.step(recurring);
+  p.ui.flagBtn.click();
+  assert.equal(p.w.api.library.size,0);
+  assert.equal(p.w.api.totals.watched,0);
+});
+test('unaltered audio decisions over 1200 synthetic ticks',t=>{
+  const a=player(t), b=player(t,{shadowMode:false});
+  const lines=['coming up','back after this',recurring,'', 'and we are back','>> MARKET TODAY','federal reserve'];
+  for(let i=0;i<1200;i++){
+    const line=lines[Math.floor(i/13)%lines.length];
+    a.step(line); b.step(line);
+    assert.equal(a.video.muted,b.video.muted);
+    assert.equal(a.video.volume,b.video.volume);
+    assert.equal(a.s.phase,b.s.phase);
+  }
+});
+test('encryption, retry, receipt, no text and no upload before pairing',async t=>{
+  const p=player(t), w=p.w, packets=[];
+  const key=require('node:crypto').randomBytes(32);
+  Object.defineProperty(w.crypto,'subtle',{value:require('node:crypto').webcrypto.subtle});
+  w.TextEncoder=TextEncoder;
+  w.prompt=()=>key.toString('hex');
+  w.GM_xmlhttpRequest=req=>{
+    const data=Buffer.from(req.data,'hex');
+    const dec=require('node:crypto').createDecipheriv('aes-256-gcm',key,data.subarray(0,12));
+    dec.setAAD(Buffer.from('yttv-1'));
+    dec.setAuthTag(data.subarray(-16));
+    const batch=JSON.parse(Buffer.concat([dec.update(data.subarray(12,-16)),dec.final()]));
+    packets.push(batch);
+    req.onload({status:200,responseText:packets.length===1?'wrong':batch.id});
+  };
+  await w.api.syncShadow(true);
+  assert.equal(packets.length,0);
+  w.api.pairServer();
+  for(let i=0;i<100 && !packets.length;i++) await new Promise(r=>setTimeout(r,5));
+  p.step(recurring);p.step('hello');
+  await w.api.syncShadow();
+  assert.equal(packets.length,3);
+  assert.equal(packets[0].id,packets[1].id);
+  assert.ok(packets[2].metrics.watched>0);
+  assert.ok(!JSON.stringify(packets).includes('bird'));
+  assert.equal(p.saved.yttv_outbox_1.length,0);
+});
+test('a later commercial matches, the initial airing cannot train on itself',t=>{
+  const p=player(t);
+  p.video.parentNode.classList.add('ad-showing');
+  p.step(recurring);
+  p.step(recurring+' today');
+  assert.equal(p.w.api.totals.matches,0);
+  p.video.parentNode.classList.remove('ad-showing');
+  p.step('and we are back',121000);
+  p.step(recurring);
+  assert.equal(p.w.api.totals.matches,1);
+  assert.equal(p.w.api.predictions[3],true);
+  assert.equal(p.video.muted,false);
 });
