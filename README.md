@@ -10,7 +10,11 @@ A Tampermonkey/Greasemonkey userscript that automatically mutes advertisements o
 
 ## Shadow testing and overnight reports (5.1)
 
-**Settings → Tuning → Shadow results and overnight reports** shows the session totals. Local shadow testing is enabled by default. The three candidates reuse the production signals and score, then track their own lock, votes and decisions. Aggressive lowers the threshold by five points, conservative raises it by five, and adaptive adds 20 points on a repeat fingerprint. Only production controls audio. No settings are promoted automatically.
+**Settings → Tuning → Shadow results and overnight reports** shows the session totals. Local shadow testing is enabled by default. The first three candidates reuse the production signals and score, then track their own lock, votes and decisions. Aggressive lowers the threshold by five points, conservative raises it by five, and adaptive adds 20 points on a repeat fingerprint. Only production controls audio. No settings are promoted automatically.
+
+**Break Hold** is a fourth shadow candidate. It follows Production into mute at the same threshold. When Production would unmute, Break Hold waits up to six seconds for confirmation. An explicit return, a recognized program correction or a program quorum releases immediately. Two distinct program captions without conflicting ad cues also release the hold. If Production mutes again during the wait, the gap counts as bridged. Channel changes and playback interruptions reset the comparison.
+
+The session display and overnight report count gaps bridged and delayed releases. Delay is relative to Production, measured at playback samples. A bridged gap could be a missed piece of the show, and a delayed release could still be inside a commercial. Compare these figures with flags. The overnight comparison includes only uploads that contain both modes. Earlier reports and snapshots retain their original modes.
 
 The script stores up to 4,096 local hashes of six-word caption fragments for 30 days. Two overlapping matches can recognize a repeated caption despite punctuation or line-boundary changes. Sources include the active player's ad marker, a strong ad phrase with supporting commercial evidence, and your flags. Automatic examples wait two minutes before matching. A correction marking a show as program blocks those fragments. **Forget fingerprints** clears this library. The optional exact-caption correction feature remains separate and can affect production if enabled.
 
@@ -186,4 +190,4 @@ Developed for CNBC and financial news viewers on YouTube TV. Optimized for finan
 
 ---
 
-**Current script version**: 5.1.5
+**Current script version**: 5.1.6
