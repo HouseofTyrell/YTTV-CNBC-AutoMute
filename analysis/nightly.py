@@ -1,0 +1,135 @@
+"""LAN-only collector and daily summary. Requires Python 3.10+ and cryptography."""
+import argparse
+import datetime as dt
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import sqlite3
+import time
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+ROOT = Path(os.getenv('YTTV_HOME', Path.home() / '.local/share/yttv'))
+MODES = ['production', 'aggressive', 'conservative', 'adaptive']
+FIELDS = ['watched', 'matches', 'flags'] + [
+    m + suffix for m in MODES for suffix in ['Muted', 'Diff', 'Changes', 'Correct']
+]
+
+
+def initialize():
+    ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
+    key = ROOT / 'pairing.txt'
+    if not key.exists():
+        with key.open('x') as f:
+            f.write(secrets.token_hex(32) + '\n')
+    with sqlite3.connect(ROOT / 'stats.sqlite') as db:
+        db.execute('CREATE TABLE IF NOT EXISTS batches(id TEXT PRIMARY KEY, stamp INTEGER, metrics TEXT)')
+
+
+def accept(data):
+    key = bytes.fromhex((ROOT / 'pairing.txt').read_text().strip())
+    raw = AESGCM(key).decrypt(data[:12], data[12:], b'yttv-1')
+    batch = json.loads(raw)
+    if not isinstance(batch, dict) or set(batch) != {'id','stamp','metrics'}:
+        raise ValueError()
+    uid, stamp, counts = batch['id'], batch['stamp'], batch['metrics']
+    if not isinstance(uid, str) or not re.fullmatch('[a-f0-9]{32}', uid):
+        raise ValueError()
+    if type(stamp) is not int or not -60 <= time.time() - stamp <= 86400:
+        raise ValueError()
+    if not isinstance(counts, dict) or set(counts) != set(FIELDS):
+        raise ValueError()
+    if any(type(v) is not int or not 0 <= v <= 86400000 for v in counts.values()):
+        raise ValueError()
+    for mode in MODES:
+        if (counts[mode+'Correct'] > counts['flags'] or
+                max(counts[mode+'Muted'], counts[mode+'Diff']) > counts['watched']):
+            raise ValueError()
+    with sqlite3.connect(ROOT / 'stats.sqlite') as db:
+        db.execute('INSERT OR IGNORE INTO batches VALUES(?,?,?)', (uid, stamp, json.dumps(counts)))
+    return uid
+
+
+class Handler(BaseHTTPRequestHandler):
+    def setup(self):
+        super().setup()
+        self.connection.settimeout(4)
+
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        try:
+            size = int(self.headers.get('Content-Length', '0'))
+            if self.path != '/v1' or not 28 <= size <= 4096:
+                raise ValueError()
+            uid = accept(self.rfile.read(size))
+        except (ValueError, TypeError, InvalidTag, TimeoutError, RecursionError):
+            self.send_error(400)
+            return
+        self.send_response(200)
+        self.send_header('Content-Type', 'text/plain')
+        self.send_header('Content-Length', '32')
+        self.end_headers()
+        self.wfile.write(uid.encode())
+
+
+class Server(HTTPServer):
+    def verify_request(self, request, address):
+        return ipaddress.ip_address(address[0]) in self.network
+
+
+def report(now=None):
+    now = now or dt.datetime.now()
+    end = now.replace(hour=2, minute=0, second=0, microsecond=0)
+    if end > now:
+        end -= dt.timedelta(days=1)
+    start = end - dt.timedelta(days=1)
+    totals = dict.fromkeys(FIELDS, 0)
+    with sqlite3.connect(ROOT / 'stats.sqlite') as db:
+        for (row,) in db.execute('SELECT metrics FROM batches WHERE stamp >= ? AND stamp < ?',
+                                 (start.timestamp(), end.timestamp())):
+            for field, value in json.loads(row).items():
+                totals[field] += value
+        db.execute('DELETE FROM batches WHERE stamp < ?', (time.time() - 31*86400,))
+    out = [f'# Auto-Mute · {start:%Y-%m-%d %H:%M} to {end:%Y-%m-%d %H:%M} local time', '']
+    if not totals['watched']:
+        out.append('No playback samples received. Check pairing if you watched during this period.')
+    else:
+        out.extend([f"Playback {totals['watched']/60000:.1f} min · Fingerprint matches {totals['matches']} · Flags {totals['flags']}", '',
+                    '| Mode | Predicted mute (s) | Disagreement with production (s) | Matched flags | Changes |',
+                    '|---|---:|---:|---:|---:|'])
+        for m in MODES:
+            out.append(f"| {m} | {totals[m+'Muted']/1000:.1f} | {totals[m+'Diff']/1000:.1f} | "
+                       f"{totals[m+'Correct']}/{totals['flags']} | {totals[m+'Changes']} |")
+        out += ['', 'Flags are selected corrections to production. Agreement on them cannot establish overall accuracy.',
+                'Times are summed across sessions by batch end time. Manual audio changes are excluded from predictions.']
+    reports = ROOT / 'reports'
+    reports.mkdir(exist_ok=True)
+    content = '\n'.join(out) + '\n'
+    for name in (f'{end.date()}.md', 'latest.md'):
+        (reports / name).write_text(content)
+    return content
+
+
+if __name__ == '__main__':
+    os.umask(0o077)
+    parser = argparse.ArgumentParser()
+    parser.add_argument('action', choices=['init','serve','report'])
+    parser.add_argument('--bind', default='127.0.0.1')
+    args = parser.parse_args()
+    initialize()
+    if args.action == 'report':
+        print(report())
+    elif args.action == 'serve':
+        addr = ipaddress.IPv4Address(args.bind)
+        if not addr.is_private or addr.is_unspecified:
+            parser.error('Use a specific private interface')
+        with Server((str(addr), 8769), Handler) as server:
+            server.network = ipaddress.ip_network(f'{addr}/24', strict=False)
+            server.serve_forever()
