@@ -20,6 +20,8 @@ The script stores up to 4,096 local hashes of six-word caption fragments for 30 
 2. Open the private file `~/.local/share/yttv/pairing.txt` on the report VM. Copy its contents into **Pair or disconnect overnight reports**. Keep this key out of GitHub, issue reports and settings exports.
 3. Check for **Received by server**. **Send summary now** retries immediately. Enter a blank key to disconnect. Use one active viewing tab per browser profile to avoid overlapping counts or competing uploads.
 
+Version 5.1.2 adds script manual hold and the video element’s muted property at batch creation (1 on, 0 off, -1 for no player). These values cannot show system or tab volume. Each encrypted summary includes sampled playback milliseconds under manual hold, separate Correct and Soft Flag counts, and the combined number of flags while held. Older uploads remain valid with status unknown. Use **Send summary now** for an immediate snapshot.
+
 Every minute, paired browsers encrypt aggregate durations, prediction changes, matches and flag agreement counts with AES-GCM. Batches also carry an ID and timestamp. Captions, viewing URLs, the key and fingerprint hashes stay in the browser or on the paired devices. Offline retries keep at most 288 batches and expire after 24 hours. Closing the tab may lose the last partial minute.
 
 The [VM service files](analysis/systemd) assume a dedicated private address on a /24 LAN, port 8769, Python 3 with cryptography, and a user systemd manager. The collector and userscript endpoint must match if moved. Keep the port off the public internet. The report runs at 02:00 America/Denver and summarizes the preceding local day ending at 02:00, by batch end time. Reports are in `~/.local/share/yttv/reports/latest.md` and dated Markdown files. Raw summary batches expire after 31 days. Late uploads can miss an already generated report.
@@ -166,4 +168,4 @@ Developed for CNBC and financial news viewers on YouTube TV. Optimized for finan
 
 ---
 
-**Current script version**: 5.1.1
+**Current script version**: 5.1.2
