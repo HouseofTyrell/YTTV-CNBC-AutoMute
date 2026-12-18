@@ -8,6 +8,24 @@
 
 A Tampermonkey/Greasemonkey userscript that automatically mutes advertisements on YouTube TV using signal-aggregation confidence scoring.
 
+## Shadow testing and overnight reports (5.1)
+
+**Settings → Tuning → Shadow results and overnight reports** shows the session totals. Local shadow testing is enabled by default. The three candidates reuse the production signals and score, then track their own lock, votes and decisions. Aggressive lowers the threshold by five points, conservative raises it by five, and adaptive adds 20 points on a repeat fingerprint. Only production controls audio. No settings are promoted automatically.
+
+The script stores up to 4,096 local hashes of six-word caption fragments for 30 days. Two overlapping matches can recognize a repeated caption despite punctuation or line-boundary changes. Sources include the active player's ad marker, a strong ad phrase with supporting commercial evidence, and your flags. Automatic examples wait two minutes before matching. A correction marking a show as program blocks those fragments. **Forget fingerprints** clears this library. The optional exact-caption correction feature remains separate and can affect production if enabled.
+
+### Pair one viewing browser
+
+1. Keep the report VM and viewing device on the same LAN. Use a userscript manager that supports GM storage and GM_xmlhttpRequest. Approve the local network grant when updating.
+2. Open the private file `~/.local/share/yttv/pairing.txt` on the report VM. Copy its contents into **Pair or disconnect overnight reports**. Keep this key out of GitHub, issue reports and settings exports.
+3. Check for **Received by server**. **Send summary now** retries immediately. Enter a blank key to disconnect. Use one active viewing tab per browser profile to avoid overlapping counts or competing uploads.
+
+Every minute, paired browsers encrypt aggregate durations, prediction changes, matches and flag agreement counts with AES-GCM. Batches also carry an ID and timestamp. Captions, viewing URLs, the key and fingerprint hashes stay in the browser or on the paired devices. Offline retries keep at most 288 batches and expire after 24 hours. Closing the tab may lose the last partial minute.
+
+The [VM service files](analysis/systemd) assume a dedicated private address on a /24 LAN, port 8769, Python 3 with cryptography, and a user systemd manager. The collector and userscript endpoint must match if moved. Keep the port off the public internet. The report runs at 02:00 America/Denver and summarizes the preceding local day ending at 02:00, by batch end time. Reports are in `~/.local/share/yttv/reports/latest.md` and dated Markdown files. Raw summary batches expire after 31 days. Late uploads can miss an already generated report.
+
+**Reading the results** — Disagreement measures how often a candidate would change the production decision. A flag records a selected error in production, so flag agreement alone cannot measure overall ad accuracy. Compare candidates against independently labeled breaks before changing thresholds. The [v5.0 baseline](https://github.com/HouseofTyrell/YTTV-CNBC-AutoMute/tree/b47b969fc855edb0ba695e01f26d86f3c85e9f45) is available for rollback.
+
 ## Quick start
 
 Install the script using the link above, open YouTube TV, and enable closed captions in the player. The script can hide the text while continuing to read it. It runs on YouTube TV across channels and is tuned for CNBC.
@@ -110,11 +128,12 @@ Flags and diagnostic exports may include caption text, timestamps, viewing URLs 
 
 ## Verification
 
-Run the synthetic playback suite with Node.js 22 or newer.
+[Playback regression](https://github.com/HouseofTyrell/YTTV-CNBC-AutoMute/actions/workflows/playback.yml) runs on pushes, pull requests and manual dispatch. For a local run use Node.js 24 and Python 3.10+ in a virtual environment.
 
 ```sh
-npm install --no-save --package-lock=false jsdom@26
-node tests/playback.cjs
+npm ci --ignore-scripts
+python3 -m pip install 'cryptography>=42,<49'
+npm test
 ```
 
 The suite exercises a simulated player and clock. For a live evaluation, compare audible ad seconds per break, muted program seconds per hour, return latency and unwanted toggles against manually labeled viewing sessions. See the [historical tuning notes](docs/tuning-runbook.md) for earlier failure patterns. Automated boundaries are predictions.
@@ -141,4 +160,4 @@ Developed for CNBC and financial news viewers on YouTube TV. Optimized for finan
 
 ---
 
-**Current script version**: 5.0.0
+**Current script version**: 5.1.0
