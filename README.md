@@ -8,38 +8,15 @@
 
 A Tampermonkey/Greasemonkey userscript that automatically mutes advertisements on YouTube TV using signal-aggregation confidence scoring.
 
-## Overview
+## Quick start
 
-This userscript intelligently detects when ads are playing on YouTube TV (primarily targeting CNBC and financial news channels) and automatically mutes them. It uses a **signal-aggregation confidence system** where 21+ weighted signals (ad-leaning and program-leaning) feed a 0-100 confidence meter — no single signal can trigger a mute on its own.
+Install the script using the link above, open YouTube TV, and enable closed captions in the player. The script can hide the text while continuing to read it. It runs on YouTube TV across channels and is tuned for CNBC.
 
-## Screenshots
+**Start muted** is off by default. Open the gear, select **General → Start muted on page load**, then **Save & Apply**. On your next page load, the script holds manual mute through channel changes. Click the speaker to resume automatic detection. The current ad may still be muted. A native mute that was already active stays under your control.
 
-The on-screen HUD shows live mute state, the program/ad confidence meter, and the top contributing signals:
+### Upgrading from v4.5.2
 
-![HUD](docs/hud.png)
-
-A data-driven settings panel exposes every detection parameter, hotkey, phrase list, and the tuning and logging tools:
-
-![Settings panel](docs/settings.png)
-
-## Features
-
-- **Signal-Aggregation Confidence Scoring**: 21+ independent signals contribute weighted scores to a 0-100 confidence meter. Muting only occurs when the aggregate confidence exceeds a configurable threshold (default: 65).
-- **Smart Caption Analysis**: Detects ads by analyzing closed caption text for pharma disclaimers, brand mentions, CTAs, offer language, imperative voice patterns, and case shift transitions.
-- **Guest Intro Detection**: Suppresses brand-name signals when editorial discussion context is detected (e.g., "joining us from Fidelity" won't trigger a mute).
-- **Sliding Caption Window**: Analyzes both the latest caption line and a sliding window of recent lines for broader context.
-- **Program Detection**: 33 CNBC anchor names, 14 named segments, 11 return-from-break phrases, and ~50 allow phrases for strong program identification.
-- **Case Shift Detection**: Tracks capitalization history — CNBC live captions are ALL CAPS while ads are mixed case. Transitions between styles provide strong directional signals.
-- **Passive Logging**: Continuous structured logging over multi-hour sessions with auto-detected ad boundaries, periodic auto-save, and flag capture for offline analysis and tuning.
-- **Active Tuning Session**: Timed 5-minute diagnostic workflow with signal snapshots, active flagging, post-session questionnaire, and downloadable JSON report.
-- **Ad Lock Mechanism**: Maintains mute for 45 seconds (configurable) during commercial breaks with a decaying floor to prevent rapid toggling.
-- **Program Quorum System**: Requires consecutive program-leaning captions before unmuting to avoid false positives.
-- **Manual Mute Override**: Toggle persistent mute independently of the auto-mute system (e.g., during meetings).
-- **Structured Feedback System**: Flag false positives/negatives with full signal breakdown capture for analysis and weight tuning.
-- **Volume Ramping**: Smooth ease-in volume ramp on unmute (1.5s default, configurable) instead of jarring instant unmute.
-- **Visual HUD**: On-screen display with confidence meter, threshold slider, signal breakdown, and mute status.
-- **Data-Driven Settings Panel**: Tabbed settings panel with all detection parameters, phrase lists, and timing controls.
-- **Hotkey Support**: Quick keyboard shortcuts for common actions.
+Keep only one copy enabled. Existing detection, display and ramp preferences carry over. The tuning toolbar, console debugging, continuous caption history and periodic diagnostic downloads default to off in v5. Re-enable them under **Tuning** as needed. Previously saved logs remain available. [Rollback source](https://github.com/HouseofTyrell/YTTV-CNBC-AutoMute/tree/backup/v4.5.2-before-v5) preserves the old version. If you reinstall it, disable automatic updates for that copy to stay on v4.
 
 ## Installation
 
@@ -61,15 +38,38 @@ A data-driven settings panel exposes every detection parameter, hotkey, phrase l
 
 Alternatively, you can copy the entire script content and create a new userscript in your manager.
 
-## How It Works
+## Controls
 
-### Signal-Aggregation Pipeline
+| Control | Action |
+| --- | --- |
+| Speaker | Toggle manual mute while detection continues |
+| Gear or Ctrl+Shift+S | Open settings |
+| Ctrl+M | Pause or resume automation. Manual mute remains independent. |
+| Ctrl+Shift+F | Correct the automatic decision and record feedback |
+| Ctrl+Shift+T | Start or stop a tuning session |
+| Ctrl+D | Download saved caption history, if enabled |
 
-```
-Caption Text → SignalCollector (21+ signals) → ConfidenceScorer (0-100) → DecisionEngine → Mute/Unmute
-```
+**General** contains playback, caption visibility and correction controls. **Display** controls the heads-up display and threshold. **Timing** and **Phrases** hold advanced settings. **Tuning** contains diagnostics, logs, import, export and reset.
 
-Each signal contributes a positive (ad-leaning) or negative (program-leaning) weight to a base score of 50. The final confidence score determines whether to mute.
+## Detection and audio
+
+The score starts at 50. The default threshold is 65. Strong individual signals can trigger a mute. The score is a heuristic and the decision also depends on recent playback history.
+
+- The four states are program, suspected ad, commercial and suspected return. A player ad marker takes priority over captions. An explicit break cue takes priority over a generic teaser.
+- The current caption and a window of five recent captions share one set of observation counters. Repeated polls and appended text do not add program votes. Strong return phrases can release audio immediately. The default quorum uses three distinct program lines and a 350 ms debounce.
+- Strong ad evidence can hold mute for 45 seconds. A frozen cue cannot renew that timer indefinitely. Missing captions alone cannot trigger mute before the script has seen captions. A 15-second startup grace period and 2.5-second loss gate apply. Isolated loss reaches the default threshold after about 5.8 seconds. After 15 seconds of missing or unchanged text the script stops trusting captions and lets any existing lock expire.
+- If the script muted the player it restores the original volume, including quiet levels. Fresh installations fade in over 800 ms. Set the ramp to zero for immediate return. A native unmute temporarily overrides automation for eight seconds by default.
+- A recent automatic mute can carry over for up to 30 seconds on a same-tab reload of the same URL. Start muted is independent of this protection.
+
+## Tuning and privacy
+
+Select **Tuning → Start tuning** for a five-minute session. **Correct** changes the decision, **Soft Flag** records a mistake without changing playback, and **+1 Min** extends the session. Stop to review the summary and optionally add feedback or download JSON. The toolbar hides when the session ends unless pinned.
+
+**Use exact caption matches from my corrections** is optional. The script checks the last 200 feedback entries for a matching v5 correction of 32–200 characters, ignoring case and spacing. A prior missed ad adds 20 points. A prior false mute subtracts 20 and can confirm program content. Explicit player ad markers still win. Clear the feedback log to forget these examples.
+
+Flags and diagnostic exports may include caption text, timestamps, viewing URLs and signal details. Review files before sharing. Passive logging downloads reports every 15 minutes and attempts a final download on unload. Caption history is a separate option. Clearing stored settings does not delete downloaded files.
+
+## Detection reference
 
 ### Ad-Leaning Signals (positive weight)
 
@@ -79,206 +79,49 @@ Each signal contributes a positive (ad-leaning) or negative (program-leaning) we
 | Hard Phrase | +40 | Pharma disclaimers, paid programming, strong ad markers |
 | Break Cue | +38 | "we'll be right back", "stay with us" |
 | Case Shift → Ad | +28 | ALL CAPS captions transition to mixed case |
-| Brand Detected | +12 | Known advertiser brands (suppressed during guest intros) |
-| Ad Context | +10 | "sponsored by", ".com", "call now" |
+| Brand Detected | +4 or +12 | Known advertiser brands (suppressed during guest intros) |
+| Ad Context | +10 | "sponsored by", "call now" |
 | URL/Phone | +10 | URLs or phone numbers in caption text |
+| Caption gap return | +8 | Brief boost following a gap of at least one second |
+| Testimonial | +12 | Mixed-case bottom captions after a qualifying loss |
 | Caption Bottomed | +10 | Captions positioned at bottom of screen |
 | CTA Detected | +8 | "apply now", "enroll", "sign up" |
 | Offer Detected | +8 | "$0 premium", "limited time", pricing language |
 | Imperative Voice | +8 | Imperative verbs + "you/your" pronouns (requires verb) |
 | Short Punchy Lines | +6 | Average caption line length < 50 chars |
 | Caps Heavy | +6 | High caps ratio in mixed-case context |
-| Price Mention | +5 | Dollar amounts, percentages (dampened during program) |
+| Price Mention | +5 | Dollar amounts (dampened during program) |
 | Caption Loss | +25 max | Captions disappear (common at ad break boundaries) |
 | Text Features | varies | Caps, punctuation density, price patterns (capped at +12 during program) |
-| Punct Heavy | +4 | Exclamation marks, ellipses |
+| Punct Heavy | +4 | Exclamation and question marks |
 
 ### Program-Leaning Signals (negative weight)
 
 | Signal | Weight | Description |
 |--------|--------|-------------|
 | Program Allow | -45 | "earnings", "breaking news", CNBC show names (suppressed when brand also detected) |
-| Return from Break | -42 | "welcome back to squawk", "we are back" |
+| Return from Break | -42 | "welcome back to squawk", "and we are back" |
 | Case Shift → Program | -28 | Mixed case captions transition to ALL CAPS (halved when ad signals present) |
 | Anchor Name | -28 | 33 CNBC anchors (Sara Eisen, Jim Cramer, etc.) |
 | Guest Intro | -22 | Editorial brand discussion context |
 | Segment Name | -18 | "lightning round", "final trades", etc. |
-| Speaker Marker | -15 | `>>` in captions (CNBC speaker change, never in ads) |
+| Speaker Marker | -15 | `>>` in captions (CNBC speaker change) |
 | Conversational | -12 | Third-person pronouns + analytical/financial terms |
 
-### State Management
+## Verification
 
-- **Ad Lock**: When confidence exceeds 82, locks mute for 45s (configurable) with a decaying floor
-- **Program Quorum**: Requires multiple consecutive program signals before unmuting
-- **Manual Override**: After flagging a false positive, prevents re-muting for 8s
-- **Recent Program**: Tracks when strong program signals last fired; dampens price/textFeatures signals within 45s
+Run the synthetic playback suite with Node.js 22 or newer.
 
-## Usage
+```sh
+npm install --no-save --package-lock=false jsdom@26
+node tests/playback.cjs
+```
 
-### Hotkeys
-
-- **Ctrl+M**: Toggle script on/off
-- **Ctrl+D**: Download caption log
-- **Ctrl+Shift+S**: Open settings panel
-- **Ctrl+Shift+F**: Flag incorrect state (captures full signal breakdown)
-- **Ctrl+Shift+T**: Start/stop tuning session
-
-### Settings Panel
-
-Press **Ctrl+Shift+S** to open the tabbed settings panel:
-
-- **General**: True mute toggle, debug logging, caption visibility, passive logging toggle
-- **HUD**: Confidence meter style, threshold slider, animation settings
-- **Timing**: Poll interval, CC loss delay, ad lock duration, quorum settings, caption window size, volume ramp
-- **Phrases**: All phrase lists (one per line, editable)
-- **Actions**: Download/clear logs, export/import settings, download/clear passive log
-
-### HUD (Heads-Up Display)
-
-The HUD shows:
-- Current mute state (MUTED/UNMUTED)
-- Reason for the current state
-- Confidence meter (bar, numeric, or both)
-- Adjustable threshold slider
-- Top 3 contributing signals with weights
-
-### Passive Logging
-
-Passive logging runs continuously in the background, capturing structured data for offline analysis:
-
-- **Periodic snapshots** every 5 seconds with confidence, signals, caption text, and mute state
-- **Transition events** captured immediately on every mute/unmute change
-- **Auto-detected boundaries** marking probable ad-break start/end events
-- **Flag events** when you press Flag Incorrect State (ground truth labels)
-- **Session lifecycle** events (start, end, manual mute on/off)
-- **Auto-save** every 15 minutes via download (filename includes start and end time)
-- **Ring buffer** holds ~2500 records (~3.5 hours) with persistence across page refreshes
-
-Download passive logs from the settings panel and provide them for analysis to tune signal weights.
-
-### Active Tuning Session
-
-The tuning session is a structured 5-minute workflow for collecting high-quality diagnostic data:
-
-1. **Start**: Click "Start Tuning" button (bottom-left) or press **Ctrl+Shift+T**
-2. **Watch**: Pay close attention and flag every incorrect mute/unmute with the "Flag Incorrect State" button
-3. **Timer**: HUD shows countdown (e.g., `[TUNING 3:45]`) so you know when the session ends
-4. **Post-session dialog**: After the timer expires, a dialog asks:
-   - Were there commercial breaks during this session?
-   - Where were most incorrect states? (false positives / false negatives / both / none)
-   - Optional notes
-5. **Download report**: Comprehensive JSON file with signal snapshots (every 5s), all flags, caption log, settings, and your feedback
-
-### Feedback System
-
-Click the red "Flag Incorrect State" button (or press Ctrl+Shift+F) when the script makes a mistake. Each feedback entry captures:
-- Whether it was a false positive or false negative
-- Full signal array with weights and matches
-- Last 5 caption lines for context
-- Confidence score and ad lock state
-- URL and timestamp
-
-Download feedback as JSON from the settings panel for analysis and weight tuning.
-
-## Configuration
-
-### Key Settings
-
-| Setting | Default | Description |
-|---------|---------|-------------|
-| `intervalMs` | 150 | How often to check captions (ms) |
-| `confidenceThreshold` | 65 | Mute when confidence >= this (0-100) |
-| `muteOnNoCCDelayMs` | 2500 | How quickly to mute when captions disappear (ms) |
-| `noCcHitsToMute` | 2 | Consecutive no-caption checks before muting |
-| `minAdLockMs` | 45000 | Minimum ad lock duration (45 seconds) |
-| `programVotesNeeded` | 2 | Program signals needed before unmute consideration |
-| `programQuorumLines` | 3 | Consecutive program captions needed to unmute |
-| `unmuteDebounceMs` | 350 | Delay before unmuting after program detected (ms) |
-| `manualOverrideMs` | 8000 | Override duration after flagging false positive (ms) |
-| `captionWindowSize` | 5 | Number of recent caption lines for window analysis |
-| `volumeRampMs` | 1500 | Volume ramp duration on unmute (0 = instant) |
-| `tuningDurationMs` | 300000 | Tuning session length (5 minutes) |
-| `passiveLogging` | true | Enable continuous passive logging |
-| `passiveLogIntervalMs` | 5000 | Passive snapshot interval |
-| `passiveSaveIntervalMs` | 900000 | Passive auto-save interval (15 minutes) |
-| `passiveLogCapacity` | 2500 | Max records in passive log ring buffer |
-
-### Phrase Lists
-
-The script includes extensive customizable phrase lists:
-
-- **Hard Phrases**: Rx disclaimers, pharma safety info, paid programming, strong ad markers
-- **Brand Terms**: ~100 advertisers across financial, telecom, pharma, insurance, auto, tech, gold, and legal categories
-- **Ad Context**: Sponsorship language, promo codes, guarantees, order/shop CTAs
-- **CTA Terms**: "apply now", "call today", "learn more"
-- **Offer Terms**: Pricing, guarantees, benefits
-- **Allow Phrases**: ~50 CNBC show names, welcome variants, market terms, conversational anchors
-- **Break Phrases**: Commercial break announcements
-- **Anchor Names**: 33 CNBC on-air personalities
-- **Segment Names**: 14 named CNBC segments
-- **Return-from-Break**: 11 phrases indicating program resumption
-
-All lists are editable in the settings panel (Phrases tab).
-
-## Logging and Debugging
-
-### Caption Logs
-
-All captions are logged with timestamps. Access them via:
-- **Ctrl+D**: Download current log as text file
-- Settings panel: Configure auto-download intervals, clear logs
-
-### Feedback Logs
-
-Structured JSON logs of every false positive/negative flag. Download from Settings > Actions.
-
-### Console Debugging
-
-Enable in settings:
-- `debug`: General logging (mute/unmute events, route changes, boot info)
-- `debugVerboseCC`: Log every caption change in real-time
+The suite exercises a simulated player and clock. For a live evaluation, compare audible ad seconds per break, muted program seconds per hour, return latency and unwanted toggles against manually labeled viewing sessions. See the [historical tuning notes](docs/tuning-runbook.md) for earlier failure patterns. Automated boundaries are predictions.
 
 ## Troubleshooting
 
-### Script Not Working
-
-1. Ensure closed captions are enabled on YouTube TV
-2. Check browser console for errors (F12)
-3. Verify userscript manager is active and script is enabled
-4. Try reloading the page
-- YouTube TV may have changed its page layout or caption format — check this repo for an updated script version
-
-### Too Many False Positives (Muting During Shows)
-
-1. Raise `confidenceThreshold` (try 70-75)
-2. Add common show phrases to "Allow Phrases" list
-3. Decrease `minAdLockMs` (shorter ad lock duration)
-4. Check feedback log to see which signals are triggering
-
-### Not Muting Ads
-
-1. Lower `confidenceThreshold` (try 55-60)
-2. Add common ad phrases to "Hard Phrases" or "Brand Terms"
-3. Decrease `muteOnNoCCDelayMs` (faster mute on caption loss)
-4. Check caption logs to see what text appears during ads
-
-### HUD Issues
-
-- Not visible: Enable "Show HUD always" in settings
-- Wrong position: HUD is fixed to bottom-center; check for page zoom issues
-- Not updating: Verify script is enabled (Ctrl+M to toggle)
-
-## Technical Details
-
-- **Architecture**: SignalCollector → ConfidenceScorer → DecisionEngine pipeline
-- **Namespace**: Uses `window.__yttpMute__` to prevent conflicts
-- **Storage**: Settings and logs persist via GM_getValue/localStorage with debounced writes
-- **PhraseIndex**: Compiled regex from phrase lists (3-10x faster than array iteration)
-- **TextAnalyzer**: CharCode-based text analysis (no regex array allocations)
-- **Route Detection**: History API interception (pushState/replaceState + popstate)
-- **HUD**: Build DOM once, update only textContent on subsequent calls
-- **DOM Caching**: Video and caption window queries cached with 2s TTL
-- **Passive Log**: Ring buffer with GM persistence, auto-boundary detection, periodic auto-save via GM_download
+If detection is inactive, check that captions update in YouTube TV with **Hide captions** off. Enable the display to inspect the reason and score. If audio stays muted, check the manual speaker button and native player mute. Use **Correct** when an automatic decision is wrong. Changing the threshold affects both missed ads and false mutes.
 
 ## License
 
@@ -298,4 +141,4 @@ Developed for CNBC and financial news viewers on YouTube TV. Optimized for finan
 
 ---
 
-**Current script version**: 4.5.2
+**Current script version**: 5.0.0
