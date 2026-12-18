@@ -1,0 +1,9 @@
+{
+  "dependencies": {
+    "jsdom": "^26.1.0"
+  },
+  "name": "yttv-auto-mute",
+  "scripts": {
+    "test": "node --check youtubetv-auto-mute.user.js && node tests/playback.cjs && python3 -m unittest discover -s analysis"
+  }
+}
