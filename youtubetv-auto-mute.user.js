@@ -841,8 +841,8 @@
     dirty = false;
   }
   function emptyMetrics() {
-    const m = {watched:0, matches:0, flags:0, manualMs:0, corrections:0, softFlags:0, manualFlags:0};
-    for (const name of modes) for (const suffix of ['Muted','Diff','Changes','Correct']) m[name+suffix]=0;
+    const m = {activeMs:0, watched:0, matches:0, flags:0, manualMs:0, corrections:0, softFlags:0, manualFlags:0};
+    for (const name of modes) for (const suffix of ['Muted','Diff','Changes','Correct','ActiveMuted','ActiveDiff']) m[name+suffix]=0;
     return m;
   }
   let totals = emptyMetrics(), pending = emptyMetrics();
@@ -862,6 +862,30 @@
     lastSample = lastHit = 0;
   }
   resetShadow();
+  // Explicit feedback renews the window. Detector events cannot extend it.
+  let activeUntil = 0, activeFrom = 0;
+  function setReview(active) {
+    const now = Date.now();
+    if (active) {
+      if (now >= activeUntil) activeFrom = now;
+      activeUntil = now + 30*60000;
+    } else activeUntil = Math.min(activeUntil, now);
+    updateReview();
+  }
+  function updateReview() {
+    if (!NS.reviewBtn) return;
+    const seconds = Math.max(0, Math.ceil((activeUntil-Date.now())/1000));
+    const label = seconds ? 'Tuning · ' + Math.floor(seconds/60) + ':' +
+      String(seconds%60).padStart(2,'0') : 'Passive';
+    const btn = NS.reviewBtn;
+    if (btn.textContent !== label) {
+      btn.textContent = label;
+      btn.setAttribute('aria-pressed',String(!!seconds));
+      btn.title = seconds ? 'End active tuning now' : 'Start 30 minutes of active tuning';
+      btn.style.background = seconds ? '#16664f' : '#394352';
+    }
+    NS.btnContainer.style.display = S.showTuningUI || State.tuningActive || seconds ? 'flex' : 'none';
+  }
   function shadowSample(text, signals, confidence, fresh, newLine, unavailable, automatic, playerAd, mild) {
     if (!S.shadowMode) return;
     const now = Date.now();
@@ -893,9 +917,13 @@
     }
     const dt = now-lastSample;
     if (previous && dt >= 0 && dt <= Math.max(2500, S.intervalMs*2)) {
+      const active = Math.max(0, Math.min(now,activeUntil)-Math.max(lastSample,activeFrom));
+      add('activeMs',active);
       add('watched',dt);
       if (previousHold) add('manualMs',dt);
       for (const [i,name] of modes.entries()) {
+        if (previous[i]) add(name+'ActiveMuted',active);
+        if (previous[i] !== previous[0]) add(name+'ActiveDiff',active);
         if (previous[i]) add(name+'Muted',dt);
         if (previous[i] !== previous[0]) add(name+'Diff',dt);
         if (previous[i] !== predictions[i]) add(name+'Changes');
@@ -906,6 +934,7 @@
     previous = predictions;
   }
   function shadowFlag(text, wasMuted, soft=false) {
+    setReview(true);
     if (!S.shadowMode || !previous || Date.now()-lastSample > 3000) return;
     add('flags');
     add(soft ? 'softFlags' : 'corrections');
@@ -944,6 +973,7 @@
       if (pending.watched || pending.flags || probe) {
         const id = hex(crypto.getRandomValues(new Uint8Array(16)));
         // Snapshot at batch creation so retries retain the original state.
+        pending.activeTuning = Number(Date.now() < activeUntil);
         pending.manualHold = Number(State.manualMuteActive);
         pending.playerMuted = State.videoRef ? Number(State.videoRef.muted) : -1;
         queue.push({id,stamp:now,metrics:pending});
@@ -1491,7 +1521,7 @@
       const remaining = Math.max(0, State.tuningEndMs - Date.now());
       const min = Math.floor(remaining / 60000);
       const sec = Math.floor((remaining % 60000) / 1000);
-      statusPrefix = '[TUNING ' + min + ':' + String(sec).padStart(2, '0') + '] ' + statusPrefix;
+      statusPrefix = '[RECORDING ' + min + ':' + String(sec).padStart(2, '0') + '] ' + statusPrefix;
     }
     // Truncate CC snippet for HUD display stability (max 60 chars)
     const hudCcSnippet = truncate(info.ccSnippet, 60);
@@ -1921,7 +1951,10 @@
     NS.flagBtn=button(row1,'',flagIncorrectState);
     NS.flagBtn.style.minWidth='110px';
     NS.softFlagBtn=button(row1,'Flag only',flagTuningOnly);
-    NS.tuningBtn=button(row2,'Stop session',stopTuningSession);
+    NS.reviewBtn=button(row1,'',()=>setReview(Date.now() >= activeUntil));
+    NS.reviewBtn.style.cssText+=';font-variant-numeric:tabular-nums;min-width:112px';
+    setInterval(updateReview,1000);
+    NS.tuningBtn=button(row2,'Stop recording',stopTuningSession);
     NS.feedbackNote=document.createElement('div');
     NS.feedbackNote.setAttribute('role','status');
     NS.feedbackNote.style.cssText='display:none;align-self:flex-start;background:#131922ed;color:white;border-radius:6px;padding:5px 8px;font:12px system-ui';
@@ -2066,6 +2099,7 @@
   /* ---------- TUNING SESSION ---------- */
   function startTuningSession() {
     if (document.getElementById('yttp-tuning-dl')) return;
+    setReview(true);
     State.tuningActive = true;
     refreshControls();
     State.tuningStartMs = Date.now();
@@ -2075,7 +2109,7 @@
     State.tuningCaptions = [];
     log('Tuning session started (' + (S.tuningDurationMs / 60000) + ' min)');
     if (NS.tuningBtn) {
-      NS.tuningBtn.textContent = 'Stop session';
+      NS.tuningBtn.textContent = 'Stop recording';
       NS.tuningBtn.style.background = '#e5534b';
     }
     if (NS.tuningRow) NS.tuningRow.style.display = 'flex';
@@ -2332,7 +2366,7 @@
       menuBtn('flagOnly','Flag only','Alt+Shift+F','#444');
     tabContent.actions = `
       <div style="display:grid;gap:8px;">
-        ${menuBtn('startTuning','Start Tuning Session','Ctrl+Shift+T','#238636')}
+        ${menuBtn('startTuning','Start diagnostic recording','Ctrl+Shift+T','#238636')}
         ${tabContent.actions}
       </div>
       <details><summary style="cursor:pointer" id="shadowTitle">Shadow results and overnight reports</summary>
@@ -2454,7 +2488,7 @@
     const _tuneBtn = panel.querySelector('#startTuning');
     if (_tuneBtn) {
       const _tuneLbl = _tuneBtn.querySelector('span');
-      if (State.tuningActive && _tuneLbl) { _tuneLbl.textContent = 'Stop Tuning Session'; _tuneBtn.style.background = '#e5534b'; }
+      if (State.tuningActive && _tuneLbl) { _tuneLbl.textContent = 'Stop recording'; _tuneBtn.style.background = '#e5534b'; }
       _tuneBtn.onclick = () => { if (State.tuningActive) stopTuningSession(); else { startTuningSession(); togglePanel(); } };
     }
     panel.querySelector('#yttp-save').onclick = () => {
@@ -2470,13 +2504,12 @@
   }
   function refreshControls() {
     updateSummary();
-    const visible = S.showTuningUI || State.tuningActive;
-    if (NS.btnContainer) NS.btnContainer.style.display = visible ? 'flex' : 'none';
+    updateReview();
     updateFeedbackButtons();
     const action = NS.panelEl?.querySelector('#flagState span');
     if (action && NS.flagBtn) action.textContent = NS.flagBtn.textContent;
     const tune = NS.panelEl?.querySelector('#startTuning span');
-    if (tune) tune.textContent = State.tuningActive ? 'Stop tuning' : 'Start tuning';
+    if (tune) tune.textContent = State.tuningActive ? 'Stop recording' : 'Start recording';
     const toggle = NS.panelEl?.querySelector('#toggleEnabled span');
     if (toggle) toggle.textContent = State.enabled ? 'Pause automation' : 'Resume automation';
   }
