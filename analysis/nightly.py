@@ -24,6 +24,11 @@ FIELDS = ['watched', 'matches', 'flags'] + [
 STATUS_FIELDS = ['manualHold','playerMuted','manualMs','corrections','softFlags','manualFlags']
 
 
+ACTIVITY_FIELDS = ['activeTuning','activeMs'] + [
+    m + suffix for m in MODES for suffix in ['ActiveMuted','ActiveDiff']
+]
+
+
 def initialize():
     ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
     key = ROOT / 'pairing.txt'
@@ -45,7 +50,8 @@ def accept(data):
         raise ValueError()
     if type(stamp) is not int or not -60 <= time.time() - stamp <= 86400:
         raise ValueError()
-    if not isinstance(counts, dict) or set(counts) not in (set(FIELDS), set(FIELDS + STATUS_FIELDS)):
+    if not isinstance(counts, dict) or set(counts) not in (set(FIELDS), set(FIELDS + STATUS_FIELDS),
+            set(FIELDS + STATUS_FIELDS + ACTIVITY_FIELDS)):
         raise ValueError()
     if any(type(v) is not int or not (-1 if k == 'playerMuted' else 0) <= v <= 86400000
            for k, v in counts.items()):
@@ -55,6 +61,15 @@ def accept(data):
                 counts['manualMs'] > counts['watched'] or counts['manualFlags'] > counts['flags'] or
                 counts['corrections'] + counts['softFlags'] != counts['flags']):
             raise ValueError()
+    if 'activeTuning' in counts:
+        if counts['activeTuning'] not in (0,1) or counts['activeMs'] > counts['watched']:
+            raise ValueError()
+        for mode in MODES:
+            for suffix in ('Muted','Diff'):
+                active = counts[mode+'Active'+suffix]
+                rest = counts[mode+suffix] - active
+                if active > counts['activeMs'] or not 0 <= rest <= counts['watched']-counts['activeMs']:
+                    raise ValueError()
     for mode in MODES:
         if (counts[mode+'Correct'] > counts['flags'] or
                 max(counts[mode+'Muted'], counts[mode+'Diff']) > counts['watched']):
@@ -99,13 +114,18 @@ def report(now=None):
     if end > now:
         end -= dt.timedelta(days=1)
     start = end - dt.timedelta(days=1)
-    totals = dict.fromkeys(FIELDS + STATUS_FIELDS, 0)
+    totals = dict.fromkeys(FIELDS + STATUS_FIELDS + ACTIVITY_FIELDS, 0)
     covered = classified = 0
+    activity_covered = 0
+    last_active = None
     latest = None
     with sqlite3.connect(ROOT / 'stats.sqlite') as db:
         for (row,) in db.execute('SELECT metrics FROM batches WHERE stamp >= ? AND stamp < ? ORDER BY stamp, rowid',
                                  (start.timestamp(), end.timestamp())):
             counts = json.loads(row)
+            if 'activeTuning' in counts:
+                activity_covered += counts['watched']
+                last_active = counts['activeTuning']
             if 'manualHold' in counts:
                 covered += counts['watched']
                 classified += counts['flags']
@@ -125,6 +145,15 @@ def report(now=None):
                        f"{totals[m+'Correct']}/{totals['flags']} | {totals[m+'Changes']} |")
         out += ['', 'Flags are selected corrections to production. Agreement on them cannot establish overall accuracy.',
                 'Times are summed across sessions by batch end time. Manual audio changes are excluded from predictions.']
+    if last_active is not None:
+        out.extend(['', '## Tuning activity', '',
+                    f"Last status · {'Tuning' if last_active else 'Passive'}",
+                    f"Active {totals['activeMs']/60000:.2f} min · Passive {(activity_covered-totals['activeMs'])/60000:.2f} min · Unknown {(totals['watched']-activity_covered)/60000:.2f} min",
+                    'Only explicit flags provide labels. Unflagged playback is never scored as correct.', '',
+                    '| Mode | Predicted mute while active (s) | Disagreement while active (s) |',
+                    '|---|---:|---:|'])
+        for m in MODES:
+            out.append(f"| {m} | {totals[m+'ActiveMuted']/1000:.1f} | {totals[m+'ActiveDiff']/1000:.1f} |")
     if latest is not None:
         held = 'on' if latest['manualHold'] else 'off'
         player = {-1:'unavailable', 0:'off', 1:'on'}[latest['playerMuted']]
