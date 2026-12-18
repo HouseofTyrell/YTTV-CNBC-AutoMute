@@ -301,7 +301,7 @@ test('explicit manual hold survives repeated player unmutes, sleep, swaps and re
 test('reload preserves speaker hold, shadow and tuning still track actual decisions',t=>{
   const p=player(t,{}, {},false,{},true);
   assert.equal(p.video.muted,true);
-  p.ui.tuningBtn.click();
+  p.ui.settingsBtn.click();p.d.querySelector("#startTuning").click();
   p.step('hello');
   p.step('back after this');
   p.step('and we are back',1000);
@@ -331,4 +331,63 @@ test('speaker hold interrupts a fade without losing original volume',t=>{
   assert.equal(p.video.muted,true);
   p.ui.muteBtn.click();p.step();p.step(undefined,1000);
   assert.equal(p.video.volume,.4);
+});
+
+test('everyday buttons correct in both directions without starting a session',t=>{
+  const p=player(t,{showTuningUI:true});
+  p.step('federal reserve');
+  const {flagBtn,softFlagBtn,tuningRow}=p.ui;
+  assert.equal(flagBtn.parentNode,softFlagBtn.parentNode);
+  assert.equal(tuningRow.style.display,'none');
+  assert.equal(flagBtn.textContent,'Mute ad');
+  flagBtn.click();
+  p.step(undefined,1000);
+  assert.equal(p.video.muted,true);
+  assert.equal(flagBtn.textContent,'Unmute show');
+  flagBtn.click();
+  p.step(undefined,1000);
+  assert.equal(p.video.muted,false);
+  assert.equal(p.video.volume,.4);
+  assert.equal(flagBtn.textContent,'Mute ad');
+  assert.equal(p.w.api.totals.corrections,2);
+  assert.equal(p.s.tuningActive,false);
+});
+test('flag only logs show and ad errors without changing playback or the lock',t=>{
+  const p=player(t,{showTuningUI:true});
+  p.step('hello');
+  p.ui.softFlagBtn.click();
+  assert.equal(p.video.muted,false);
+  assert.equal(p.s.autoMuted,false);
+  p.step('back after this');
+  const lock=p.s.adLockUntil;
+  p.ui.softFlagBtn.click();
+  assert.equal(p.video.muted,true);
+  assert.equal(p.s.autoMuted,true);
+  assert.equal(p.s.adLockUntil,lock);
+  assert.equal(p.w.api.totals.softFlags,2);
+  assert.equal(p.w.api.totals.corrections,0);
+  assert.equal(p.s.tuningActive,false);
+});
+test('marking a show never releases the manual speaker lock',t=>{
+  const p=player(t,{showTuningUI:true,startMuted:true});
+  p.step('back after this');
+  assert.equal(p.ui.flagBtn.textContent,'Mark show');
+  p.ui.flagBtn.click();
+  assert.equal(p.ui.flagBtn.textContent,'Mark ad');
+  assert.equal(p.s.manualMuteActive,true);
+  assert.equal(p.video.muted,true);
+  assert.equal(p.w.api.totals.manualFlags,1);
+});
+test('timed session tools appear only while recording',t=>{
+  const p=player(t,{showTuningUI:true});
+  p.ui.settingsBtn.click();
+  p.d.querySelector('#startTuning').click();
+  assert.equal(p.ui.tuningRow.style.display,'flex');
+  const end=p.s.tuningEndMs;
+  p.ui.addMinBtn.click();
+  assert.equal(p.s.tuningEndMs,end+60000);
+  p.ui.tuningBtn.click();
+  assert.equal(p.s.tuningActive,false);
+  assert.equal(p.ui.tuningRow.style.display,'none');
+  assert.equal(p.ui.btnContainer.style.display,'flex');
 });
