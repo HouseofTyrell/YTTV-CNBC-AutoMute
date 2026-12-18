@@ -2,7 +2,7 @@
 // @name         YTTV Auto-Mute (v5.1.0)
 // @namespace    http://tampermonkey.net/
 // @description  Mute YouTube TV commercial breaks using captions and player signals. Includes optional start muted and local diagnostics.
-// @version      5.1.2
+// @version      5.1.3
 // @updateURL    https://raw.githubusercontent.com/HouseofTyrell/YTTV-CNBC-AutoMute/main/youtubetv-auto-mute.user.js
 // @downloadURL  https://raw.githubusercontent.com/HouseofTyrell/YTTV-CNBC-AutoMute/main/youtubetv-auto-mute.user.js
 // @match        https://tv.youtube.com/watch/*
@@ -351,6 +351,7 @@
     rafScheduled: false,
     adLockUntil: 0,
     programVotes: 0,
+    correctionMuteUntil: 0,
     manualOverrideUntil: 0,
     noCcConsec: 0,
     bottomConsec: 0,
@@ -395,7 +396,7 @@
       this.lastStrongProgramMs = 0;
       this.adLockUntil = 0;
       this.programVotes = 0;
-      this.manualOverrideUntil = 0;
+      this.correctionMuteUntil = this.manualOverrideUntil = 0;
       this.noCcConsec = 0;
       this.bottomConsec = 0;
       this.programQuorumCount = 0;
@@ -1274,7 +1275,7 @@
       _passiveFlushTimer = null;
       if (!clearing && _passiveDirty) {
         kvSet(PASSIVE_LOG_KEY, State.passiveLog);
-        kvSet(PASSIVE_META_KEY, { sessionStart: State.passiveSessionStart, version: '5.1.2' });
+        kvSet(PASSIVE_META_KEY, { sessionStart: State.passiveSessionStart, version: '5.1.3' });
         _passiveDirty = false;
       }
     }, 10000);
@@ -1295,7 +1296,7 @@
       .filter(r => r.event === 'boundary')
       .map(r => ({ type: r.type, t: r.t, trigger: r.trigger }));
     const report = {
-      version: '5.1.2',
+      version: '5.1.3',
       format: 'passive_log',
       sessionStart: new Date(State.passiveSessionStart).toISOString(),
       savedAt: new Date().toISOString(),
@@ -1313,7 +1314,7 @@
     const pad = n => String(n).padStart(2, '0');
     const d = new Date(State.passiveSessionStart);
     const n = new Date();
-    const name = `yttp_passive_${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}-${pad(n.getHours())}${pad(n.getMinutes())}_v5.1.2.json`;
+    const name = `yttp_passive_${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}-${pad(n.getHours())}${pad(n.getMinutes())}_v5.1.3.json`;
     downloadText(name, JSON.stringify(report, null, 2));
     log('Passive log auto-saved:', name, `(${State.passiveLog.length} entries)`);
   }
@@ -1461,6 +1462,7 @@
     // Track the requested state separately from native mute.
     State.lastMuteState=shouldMute;
     applyMute(video, shouldMute);
+    updateFeedbackButtons();
 
     if(changed){
       const lockMsLeft=Math.max(0,State.adLockUntil-Date.now());
@@ -1697,9 +1699,11 @@
       shadowSample(ccText, signals, confidence, fresh, newLine, unavailable, automatic, domAdShowing, allMild);
     } catch (error) { log('Shadow sample skipped',error); }
     passiveBoundaryCheck(confidence, automatic, signals);
+    if (fresh && signals.some(s=>s.source==='returnFromBreak')) State.correctionMuteUntil=0;
     const reason = State.manualMuteActive ? 'MANUAL_MUTE' : !State.enabled ? 'DISABLED' :
-      t < State.manualOverrideUntil ? 'MANUAL_OVERRIDE' : null;
-    const decision = reason ? {shouldMute: State.manualMuteActive, reason, virtualReason: automatic.reason} : automatic;
+      t < State.manualOverrideUntil ? 'MANUAL_OVERRIDE' :
+      t < State.correctionMuteUntil ? 'FLAG_MUTE' : null;
+    const decision = reason ? {shouldMute: State.manualMuteActive || reason === 'FLAG_MUTE', reason, virtualReason: automatic.reason} : automatic;
 
     // Store last signals for feedback system
     State.lastSignals = signals;
@@ -1842,7 +1846,38 @@
   }
   watchRouteChanges();
 
-  /* ---------- BOTTOM-LEFT CONTROL BUTTONS ---------- */
+  /* ---------- FEEDBACK CONTROLS ---------- */
+  function feedbackMuted() {
+    // Manual holds and paused automation must never be released by a correction.
+    return State.manualMuteActive || !State.enabled ? State.autoMuted : State.lastMuteState === true;
+  }
+
+  function updateFeedbackButtons() {
+    if (!NS.flagBtn) return;
+    const muted = feedbackMuted();
+    const protectedAudio = State.manualMuteActive || !State.enabled ||
+      (State.videoRef?.muted && !audio);
+    const label = protectedAudio ? (muted ? 'Mark show' : 'Mark ad') :
+      (muted ? 'Unmute show' : 'Mute ad');
+    if (NS.flagBtn.textContent !== label) {
+      NS.flagBtn.textContent = label;
+      NS.flagBtn.style.background = muted ? '#147456' : '#b33632';
+      NS.flagBtn.title = protectedAudio ? 'Correct detection and keep your audio setting' :
+        'Correct detection and change playback (Ctrl+Shift+F)';
+      const menu = NS.panelEl?.querySelector('#flagState span');
+      if (menu) menu.textContent = label;
+    }
+    const hint = State.autoMuted ? 'Flag a show mistaken for an ad' : 'Flag a missed ad';
+    if (NS.softFlagBtn.title !== hint) NS.softFlagBtn.title = hint;
+  }
+
+  function confirmFeedback(message) {
+    clearTimeout(NS.feedbackTimer);
+    NS.feedbackNote.textContent = message;
+    NS.feedbackNote.style.display = 'block';
+    NS.feedbackTimer = setTimeout(()=>{ NS.feedbackNote.style.display='none'; },1400);
+  }
+
   function ensureControlButtons(){
     if(NS.btnContainer)return;
 
@@ -1874,32 +1909,24 @@
       'min-width:76px','text-align:center'
     ].join(';');
 
-    // Flag Incorrect State button (row 1)
-    const flagBtn=document.createElement('button');
-    flagBtn.textContent='Correct';
-    flagBtn.style.cssText=btnStyle.replace('#1f6feb','#e5534b');
-    flagBtn.addEventListener('click',flagIncorrectState);
-    row1.appendChild(flagBtn); NS.flagBtn=flagBtn;
-
-    // Start Tuning Session button (row 1)
-    const tuneBtn=document.createElement('button');
-    tuneBtn.textContent='Start Tuning';
-    tuneBtn.style.cssText=btnStyle.replace('#1f6feb','#238636');
-    tuneBtn.addEventListener('click',()=>{
-      if(State.tuningActive)stopTuningSession();
-      else startTuningSession();
-    });
-    if (!S.showTuningUI) tuneBtn.style.display='none';
-    row1.appendChild(tuneBtn);
-    NS.tuningBtn=tuneBtn;
-
-    // Soft Flag button (row 2, visible only during tuning)
-    const softFlagBtn=document.createElement('button');
-    softFlagBtn.textContent='Soft Flag';
-    softFlagBtn.style.cssText=btnStyle.replace('#1f6feb','#b08800');
-    softFlagBtn.addEventListener('click',flagTuningOnly);
-    row2.appendChild(softFlagBtn);
-    NS.softFlagBtn=softFlagBtn;
+    function button(row,label,handler) {
+      const btn=document.createElement('button');
+      btn.type='button';
+      btn.textContent=label;
+      btn.style.cssText=btnStyle+';background:#29313e;font-weight:600';
+      btn.addEventListener('click',handler);
+      row.appendChild(btn);
+      return btn;
+    }
+    NS.flagBtn=button(row1,'',flagIncorrectState);
+    NS.flagBtn.style.minWidth='110px';
+    NS.softFlagBtn=button(row1,'Flag only',flagTuningOnly);
+    NS.tuningBtn=button(row2,'Stop session',stopTuningSession);
+    NS.feedbackNote=document.createElement('div');
+    NS.feedbackNote.setAttribute('role','status');
+    NS.feedbackNote.style.cssText='display:none;align-self:flex-start;background:#131922ed;color:white;border-radius:6px;padding:5px 8px;font:12px system-ui';
+    container.appendChild(NS.feedbackNote);
+    updateFeedbackButtons();
 
     // Add 1 Minute button (row 2, visible only during tuning)
     const addMinBtn=document.createElement('button');
@@ -1913,7 +1940,8 @@
   function flagIncorrectState(){
     const {captionWindow,video}=detectNodes();
     const cc=(captionWindow?.textContent||'').trim();
-    const wasMuted=State.autoMuted;
+    if (!video) return;
+    const wasMuted=feedbackMuted();
     shadowFlag(cc,wasMuted);
 
     const entry = {
@@ -1960,12 +1988,14 @@
 
     if(video){
       if(wasMuted){
+        State.correctionMuteUntil=0;
         State.autoMuted=false;
         State.adLockUntil=0;
         State.programQuorumCount=S.programQuorumLines;
         State.manualOverrideUntil=Date.now()+S.manualOverrideMs;
         setMuted(video,false,{reason:'FLAG_UNMUTE',match:null,ccSnippet:truncate(cc),noCcMs:Date.now()-State.lastCcSeenMs,confidence:State.currentConfidence,signals:[]});
       }else{
+        State.correctionMuteUntil=Date.now()+S.manualOverrideMs;
         State.autoMuted=true;
         State.manualOverrideUntil=0;
         State.adLockUntil=Date.now()+S.minAdLockMs;
@@ -1975,11 +2005,13 @@
       }
     }
 
+    confirmFeedback(wasMuted ? 'Show correction saved' : 'Ad correction saved');
     log('Feedback logged:', entry.action, 'confidence:', entry.confidence, 'signals:', entry.signals.length);
   }
 
   function flagTuningOnly() {
-    const {captionWindow}=detectNodes();
+    const {captionWindow,video}=detectNodes();
+    if (!video) return;
     const cc=(captionWindow?.textContent||'').trim();
     const wasMuted=State.autoMuted;
     shadowFlag(cc,wasMuted,true);
@@ -2018,16 +2050,7 @@
     kvSet(FEEDBACK_KEY, _feedbackLog);
     log('Soft flag logged:', entry.action, 'confidence:', entry.confidence, '(no state change)');
 
-    if (NS.softFlagBtn) {
-      NS.softFlagBtn.textContent = 'Flagged!';
-      NS.softFlagBtn.style.background = '#238636';
-      setTimeout(() => {
-        if (NS.softFlagBtn) {
-          NS.softFlagBtn.textContent = 'Soft Flag';
-          NS.softFlagBtn.style.background = '#b08800';
-        }
-      }, 800);
-    }
+    confirmFeedback(wasMuted ? 'Flagged a show muted by mistake' : 'Flagged a missed ad');
   }
 
   function addTuningMinute() {
@@ -2052,7 +2075,7 @@
     State.tuningCaptions = [];
     log('Tuning session started (' + (S.tuningDurationMs / 60000) + ' min)');
     if (NS.tuningBtn) {
-      NS.tuningBtn.textContent = 'Stop Tuning';
+      NS.tuningBtn.textContent = 'Stop session';
       NS.tuningBtn.style.background = '#e5534b';
     }
     if (NS.tuningRow) NS.tuningRow.style.display = 'flex';
@@ -2064,10 +2087,6 @@
     State.tuningStopped = Date.now();
     refreshControls();
     log('Tuning session ended');
-    if (NS.tuningBtn) {
-      NS.tuningBtn.textContent = 'Start Tuning';
-      NS.tuningBtn.style.background = '#238636';
-    }
     if (NS.tuningRow) NS.tuningRow.style.display = 'none';
     showTuningDialog();
   }
@@ -2138,7 +2157,7 @@
     const flags = State.tuningFlags;
     const mutedCount = snaps.filter(s => s.autoMuted).length;
     const report = {
-      version: '5.1.2',
+      version: '5.1.3',
       reportType: 'tuning_session',
       sessionId: 'tuning-' + new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19),
       startTime: new Date(State.tuningStartMs).toISOString(),
@@ -2184,7 +2203,7 @@
     { id:'shadowMode', tab:'actions', type:'checkbox', label:'Compare shadow decisions and learn fingerprints locally' },
     { id:'learnCorrections', tab:'actions', type:'checkbox', label:'Use exact caption matches from my corrections' },
     { id:'keepCaptions', tab:'actions', type:'checkbox', label:'Save caption history locally' },
-    { id:'showTuningUI', tab:'actions', type:'checkbox', label:'Show tuning shortcuts over video' },
+    { id:'showTuningUI', tab:'actions', type:'checkbox', label:'Show correction and flag buttons over video' },
     { id:'passiveLogging', tab:'actions', type:'checkbox', label:'Record diagnostics and export every 15 minutes' },
     { id:'debug', tab:'actions', type:'checkbox', label:'Debug console' },
     // HUD tab
@@ -2309,7 +2328,8 @@
     const kbdS='background:#222;border:1px solid #444;border-radius:4px;padding:1px 6px;font:11px ui-monospace,Menlo,Consolas,monospace;color:#aaa;white-space:nowrap';
     const menuBtn=(id,label,shortcut,bg)=>`<button id="${id}" style="${btnS}${bg?';background:'+bg:''};display:flex;justify-content:space-between;align-items:center;width:100%;"><span>${label}</span>${shortcut?'<kbd style="'+kbdS+'">'+shortcut+'</kbd>':''}</button>`;
     tabContent.general += menuBtn('toggleEnabled','Pause automation','Ctrl+M') +
-      menuBtn('flagState','Correct detection','Ctrl+Shift+F','#444');
+      menuBtn('flagState','Correct detection','Ctrl+Shift+F','#444') +
+      menuBtn('flagOnly','Flag only','Alt+Shift+F','#444');
     tabContent.actions = `
       <div style="display:grid;gap:8px;">
         ${menuBtn('startTuning','Start Tuning Session','Ctrl+Shift+T','#238636')}
@@ -2358,7 +2378,7 @@
 
     panel.innerHTML = _html(`
       <div style="display:flex;align-items:center;gap:8px;padding:10px 12px;border-bottom:1px solid #333;">
-        <div style="font-weight:600;font-size:14px;">YTTV Auto-Mute v5.1.2 — Settings</div>
+        <div style="font-weight:600;font-size:14px;">YTTV Auto-Mute v5.1.3 — Settings</div>
         <div style="margin-left:auto;display:flex;gap:8px;">
           <button id="yttp-save" style="${btnS}">Save & Apply</button>
           <button id="yttp-close" style="${btnS};background:#444">Close</button>
@@ -2400,6 +2420,7 @@
     // Action buttons
     panel.querySelector('#yttp-close').onclick = () => togglePanel();
     panel.querySelector('#toggleEnabled').onclick = toggleAutomation;
+    panel.querySelector('#flagOnly').onclick = () => { flagTuningOnly(); togglePanel(); };
     panel.querySelector('#flagState').onclick = () => { flagIncorrectState(); togglePanel(); };
     panel.querySelector('#dl').onclick = downloadCaptionsNow;
     panel.querySelector('#clearlog').onclick = () => { window._captions_log = []; kvSet(CAPLOG_KEY, window._captions_log); alert('Caption log cleared.'); };
@@ -2451,7 +2472,9 @@
     updateSummary();
     const visible = S.showTuningUI || State.tuningActive;
     if (NS.btnContainer) NS.btnContainer.style.display = visible ? 'flex' : 'none';
-    if (NS.tuningBtn) NS.tuningBtn.style.display = '';
+    updateFeedbackButtons();
+    const action = NS.panelEl?.querySelector('#flagState span');
+    if (action && NS.flagBtn) action.textContent = NS.flagBtn.textContent;
     const tune = NS.panelEl?.querySelector('#startTuning span');
     if (tune) tune.textContent = State.tuningActive ? 'Stop tuning' : 'Start tuning';
     const toggle = NS.panelEl?.querySelector('#toggleEnabled span');
@@ -2476,6 +2499,7 @@
     if(e.ctrlKey && e.key.toLowerCase()==='m' && !e.repeat){toggleAutomation();e.preventDefault();}
     if(e.ctrlKey && (e.key==='d'||e.key==='D')){downloadCaptionsNow();e.preventDefault();}
     if(e.ctrlKey && e.shiftKey && (e.key==='s'||e.key==='S')){togglePanel();e.preventDefault();}
+    if(e.altKey && !e.ctrlKey && e.shiftKey && e.key.toLowerCase()==='f'){flagTuningOnly();e.preventDefault();}
     if(e.ctrlKey && e.shiftKey && (e.key==='f'||e.key==='F')){flagIncorrectState();e.preventDefault();}
     if(e.ctrlKey && e.shiftKey && (e.key==='t'||e.key==='T')){if(State.tuningActive)stopTuningSession();else startTuningSession();e.preventDefault();}
   },true);
@@ -2498,7 +2522,7 @@
       State.passiveSessionStart = Date.now();
       State.passiveLog = [];
     }
-    passiveEvent('session_start', { version: '5.1.2', url: location.href });
+    passiveEvent('session_start', { version: '5.1.3', url: location.href });
     schedulePassiveFlush();
   }
   startPassiveSaveTimer();
@@ -2515,9 +2539,9 @@
     if (S.passiveLogging) {
       passiveEvent('session_end');
       kvSet(PASSIVE_LOG_KEY, State.passiveLog);
-      kvSet(PASSIVE_META_KEY, { sessionStart: State.passiveSessionStart, version: '5.1.2' });
+      kvSet(PASSIVE_META_KEY, { sessionStart: State.passiveSessionStart, version: '5.1.3' });
       passiveAutoSave();
     }
   });
-  log('Booted v5.1.2',{signals:SignalCollector.signals.length,phraseCategories:Object.keys(PhraseIndex.lists).length,confidenceThreshold:S.confidenceThreshold,hideCaptions:S.hideCaptions,confidenceMeter:S.showConfidenceMeter,hudSlider:S.showHudSlider});
+  log('Booted v5.1.3',{signals:SignalCollector.signals.length,phraseCategories:Object.keys(PhraseIndex.lists).length,confidenceThreshold:S.confidenceThreshold,hideCaptions:S.hideCaptions,confidenceMeter:S.showConfidenceMeter,hudSlider:S.showHudSlider});
 })();
