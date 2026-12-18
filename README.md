@@ -8,11 +8,13 @@
 
 A Tampermonkey/Greasemonkey userscript that automatically mutes advertisements on YouTube TV using signal-aggregation confidence scoring.
 
-## Shadow testing and overnight reports (5.1)
+## Shadow testing and overnight reports (5.2)
 
 **Settings → Tuning → Shadow results and overnight reports** shows the session totals. Local shadow testing is enabled by default. The first three candidates reuse the production signals and score, then track their own lock, votes and decisions. Aggressive lowers the threshold by five points, conservative raises it by five, and adaptive adds 20 points on a repeat fingerprint. Only production controls audio. No settings are promoted automatically.
 
-**Break Hold** is a fourth shadow candidate. It follows Production into mute at the same threshold. When Production would unmute, Break Hold waits up to six seconds for confirmation. An explicit return, a recognized program correction or a program quorum releases immediately. Two distinct program captions without conflicting ad cues also release the hold. If Production mutes again during the wait, the gap counts as bridged. Channel changes and playback interruptions reset the comparison.
+**v5.1.6** runs the [previous detector](https://github.com/HouseofTyrell/YTTV-CNBC-AutoMute/tree/05a9e16a773b04418164c044e8c578347511cfe9) as a shadow with its own score, lock and votes. It sees the same captions, player markers, saved threshold and corrections as v5.2. The overnight v5.2 comparison uses only batches that contain all eight predictions.
+
+**Break Hold** shadows follow production into mute and wait up to 6, 15 or 30 seconds after production releases. An explicit return, a recognized program correction or a program quorum releases immediately. Two distinct program captions without conflicting ad cues also release the hold. If Production mutes again during the wait, the gap counts as bridged. Channel changes and playback interruptions reset the comparison.
 
 The session display and overnight report count gaps bridged and delayed releases. Delay is relative to Production, measured at playback samples. A bridged gap could be a missed piece of the show, and a delayed release could still be inside a commercial. Compare these figures with flags. The overnight comparison includes only uploads that contain both modes. Earlier reports and snapshots retain their original modes.
 
@@ -34,7 +36,7 @@ The [VM service files](analysis/systemd) assume a dedicated private address on a
 
 ## Individual flags
 
-With shadow mode on, open **Tuning → Recent flags** to compare the last ten snapshots. Each click records what the four modes predicted immediately before feedback. A check means the prediction matched the label inferred from the button you pressed. For a missed ad, mute matches. For a show muted by mistake, play matches. The score appears before the threshold. A player marker, return phrase or existing lock can override the score. The signal weights are shared inputs. Each mode has its own decision history, and Adaptive may add a fingerprint bonus.
+With shadow mode on, open **Tuning → Recent flags** to compare the last ten snapshots. Each click records what each mode predicted immediately before feedback. A check means the prediction matched the label inferred from the button you pressed. For a missed ad, mute matches. For a show muted by mistake, play matches. The score appears before the threshold. A player marker, return phrase or existing lock can override the score. The displayed cue weights come from production. The v5.1.6 shadow scores the same input using its own history. Each mode has its own decision history, and Adaptive may add a fingerprint bonus.
 
 Paired browsers also queue each snapshot for encrypted upload shortly after the click. The overnight report includes an Individual flags section by click time, with the label, feedback type, review state, manual or automatic audio controls, player mute, prediction age, decision reasons, lock time, votes and weighted cues. Paused playback or predictions older than three seconds are unscored. This information is independent of the aggregate uploads, which are grouped by batch time. Earlier totals cannot be expanded into individual flags.
 
@@ -96,7 +98,7 @@ The score starts at 50. The default threshold is 65. Strong individual signals c
 
 - The four states are program, suspected ad, commercial and suspected return. A player ad marker takes priority over captions. An explicit break cue takes priority over a generic teaser.
 - The current caption and a window of five recent captions share one set of observation counters. Repeated polls and appended text do not add program votes. Strong return phrases can release audio immediately. The default quorum uses three distinct program lines and a 350 ms debounce.
-- Strong ad evidence can hold mute for 45 seconds. A frozen cue cannot renew that timer indefinitely. Missing captions alone cannot trigger mute before the script has seen captions. A 15-second startup grace period and 2.5-second loss gate apply. Isolated loss reaches the default threshold after about 5.8 seconds. After 15 seconds of missing or unchanged text the script stops trusting captions and lets any existing lock expire.
+- The standard ad lock defaults to 45 seconds. **Mute ad** or **Mark ad** sets a lock of at least 90 seconds. **Flag only** leaves it unchanged. During a lock, a fresh return phrase or a learned show correction can release immediately. Otherwise look for two compatible program cues together or two distinct program lines within eight seconds. **Unmute show** still takes effect immediately outside manual hold. A frozen cue cannot renew that timer indefinitely. Missing captions alone cannot trigger mute before the script has seen captions. A 15-second startup grace period and 2.5-second loss gate apply. Isolated loss reaches the default threshold after about 5.8 seconds. After 15 seconds of missing or unchanged text the script stops trusting captions. For an established ad, the script can stay muted up to 15 seconds past the lock deadline. Caption loss alone cannot start or renew this extension.
 - If the script muted the player it restores the original volume, including quiet levels. Fresh installations fade in over 800 ms. Set the ramp to zero for immediate return. During an active ad lock, the script reasserts its own mute if the player resets it. Outside manual hold, an unmute following a recognized player volume control or M key temporarily overrides automation for eight seconds by default. Unrecognized shortcuts may be treated as player resets.
 - A recent automatic mute can carry over for up to 30 seconds on a same-tab reload of the same URL. Start muted is independent of this protection.
 
@@ -190,4 +192,4 @@ Developed for CNBC and financial news viewers on YouTube TV. Optimized for finan
 
 ---
 
-**Current script version**: 5.1.6
+**Current script version**: 5.2.0
