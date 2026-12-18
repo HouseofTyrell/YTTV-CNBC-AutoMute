@@ -96,6 +96,9 @@ test('absent, lost and frozen captions do not perpetually mute',t=>{
   for(let i=0;i<400;i++)p.step('back after this');
   assert.equal(p.video.muted,true);
   p.step(undefined,150);
+  assert.equal(p.w.api.predictions[6],false);
+  assert.equal(p.video.muted,true);
+  for(let i=0;i<15;i++)p.step(undefined,1000);
   assert.equal(p.video.muted,false);
 });
 test('break beats teaser and active player ad beats program',t=>{
@@ -520,25 +523,32 @@ test('unrelated clicks and expired gestures do not release commercial mute',t=>{
   assert.equal(p.video.muted,true);
 });
 
-test('Break Hold bridges a short gap, records the flag and leaves production audio alone',t=>{
+test('production bridges a gap while v5.2 would release and match a show flag',t=>{
   const p=player(t,{confidenceThreshold:60,volumeRampMs:0});
   p.step('back after this');
   assert.equal(p.w.api.predictions[4],true);
   p.step('>> federal reserve');
-  assert.equal(p.video.muted,false);
+  assert.equal(p.video.muted,true);
   assert.equal(p.w.api.predictions[4],true);
   p.ui.softFlagBtn.click();
+  const snap=p.saved.yttp_feedback_log.at(-1).snapshot;
+  assert.equal(snap.expected,'show');
+  assert.equal(snap.modes.production.lock,15);
+  assert.equal(snap.modes.legacy520.mute,false);
+  assert.equal(p.w.api.totals.legacy520Correct,1);
   const row=p.saved.yttp_feedback_log.at(-1).snapshot.modes.breakHold;
   assert.equal(row.reason,'HOLD_WAIT');
   assert.equal(row.threshold,60);
-  assert.equal(p.w.api.totals.breakHoldCorrect,1);
+  assert.equal(p.w.api.totals.breakHoldCorrect,0);
   for(let i=0;i<3;i++)p.step('>> federal reserve',1000);
   p.step('back after this',1000);
   const m=p.w.api.totals;
   assert.equal(m.bridged,1);
-  assert.equal(m.breakHoldDiff,4000);
-  assert.equal(m.breakHoldMuted,m.productionMuted+4000);
-  assert.equal(m.productionChanges-m.breakHoldChanges,2);
+  assert.equal(m.breakHoldDiff,0);
+  assert.equal(m.hold15Bridged,1);
+  assert.equal(m.legacy520Diff,4000);
+  assert.equal(m.productionMuted,m.legacy520Muted+4000);
+  assert.equal(m.legacy520Changes-m.productionChanges,2);
   assert.equal(m.delayed,0);
 });
 test('Break Hold releases on clear return, distinct program lines or timeout',t=>{
@@ -574,7 +584,7 @@ test('confirmed ad survives loss for 90s plus one bounded grace period',t=>{
   const p=player(t,{confidenceThreshold:60});
   p.step('hello');
   p.ui.flagBtn.click();
-  for(let i=1;i<=105;i++){
+  for(let i=1;i<=120;i++){
     p.step('',1000);
     if(i===46) assert.equal(p.w.api.predictions[5],false);
     if(i===91){
@@ -584,7 +594,8 @@ test('confirmed ad survives loss for 90s plus one bounded grace period',t=>{
       assert.equal(rows.legacy516.reason,'CC_UNAVAILABLE');
       assert.equal(rows.production.threshold,60);
     }
-    assert.equal(p.video.muted,i<105);
+    assert.equal(p.w.api.predictions[6],i<105);
+    assert.equal(p.video.muted,i<120);
   }
 });
 
@@ -597,6 +608,9 @@ test('isolated and appended cues cannot break a lock, independent lines can',t=>
   p.step('federal reserve meeting',1000);
   assert.equal(p.video.muted,true);
   p.step('treasury yield',1000);
+  assert.equal(p.w.api.predictions[6],false);
+  assert.equal(p.video.muted,true);
+  p.step('>> next guest');
   assert.equal(p.video.muted,false);
   p.ui.flagBtn.click();
   p.step('and we are back');
@@ -609,9 +623,9 @@ test('hold windows run independently and only production touches audio',t=>{
   p.step('>> federal reserve');
   for(let i=1;i<=30;i++){
     p.step(undefined,1000);
-    assert.equal(p.video.muted,false);
+    assert.equal(p.video.muted,i<15);
     assert.equal(p.w.api.predictions[4],i<6);
-    assert.equal(p.w.api.predictions[6],i<15);
+    assert.equal(p.w.api.predictions[6],false);
     assert.equal(p.w.api.predictions[7],i<30);
   }
   assert.equal(p.w.api.totals.hold15DelayMs,15000);
@@ -622,4 +636,28 @@ test('hold windows run independently and only production touches audio',t=>{
   p.step('back after this');
   assert.equal(p.w.api.totals.hold15Bridged,0);
   assert.equal(p.w.api.totals.hold30Bridged,1);
+});
+
+test('production hold works without telemetry and a show correction cancels it',t=>{
+  for(const shadowMode of [true,false]){
+    const p=player(t,{shadowMode,volumeRampMs:0});
+    p.step('back after this');
+    p.step('>> federal reserve');
+    for(let i=0;i<7;i++)p.step(undefined,1000);
+    assert.equal(p.video.muted,true);
+    assert.equal(p.s.autoMuted,true);
+    p.ui.flagBtn.click();
+    assert.equal(p.video.muted,false);
+    for(let i=0;i<10;i++)p.step(undefined,1000);
+    assert.equal(p.video.muted,false);
+    if(!shadowMode)assert.equal(p.w.api.totals.watched,0);
+  }
+});
+test('explicit return bypasses an in-progress production hold',t=>{
+  const p=player(t);
+  p.step('back after this');p.step('>> federal reserve');
+  assert.equal(p.video.muted,true);
+  p.step('and we are back',1000);
+  assert.equal(p.video.muted,false);
+  assert.equal(p.w.api.totals.hold15DelayMs,1000);
 });
