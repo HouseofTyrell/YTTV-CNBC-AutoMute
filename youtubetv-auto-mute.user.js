@@ -2,7 +2,7 @@
 // @name         YTTV Auto-Mute (v5.1.0)
 // @namespace    http://tampermonkey.net/
 // @description  Mute YouTube TV commercial breaks using captions and player signals. Includes optional start muted and local diagnostics.
-// @version      5.1.0
+// @version      5.1.1
 // @updateURL    https://raw.githubusercontent.com/HouseofTyrell/YTTV-CNBC-AutoMute/main/youtubetv-auto-mute.user.js
 // @downloadURL  https://raw.githubusercontent.com/HouseofTyrell/YTTV-CNBC-AutoMute/main/youtubetv-auto-mute.user.js
 // @match        https://tv.youtube.com/watch/*
@@ -793,6 +793,7 @@
 
   // Each candidate keeps separate decision history. Only production calls setMuted.
   const modes = ['production','aggressive','conservative','adaptive'];
+  // Keep @name, @namespace and pairKey stable across releases. Pairing is separate from preferences.
   const fpKey = 'yttv_fingerprints_1', pairKey = 'yttv_pair_1';
   const queueKey = 'yttv_outbox_1';
   const library = new Map();
@@ -915,7 +916,7 @@
     if (!el) return;
     el.textContent = (S.shadowMode ? 'Session' : 'Off') + ' · ' + Math.round(totals.watched/1000) +
       's observed · ' + totals.matches + ' repeat hits · ' + totals.flags + ' flags\n' +
-      modes.map(n=>n+'   '+ Math.round(totals[n+'Muted']/1000)+'s mute · '+
+      modes.map(n=>n+'   '+ Math.round(totals[n+'Muted']/1000)+'s predicted mute · '+
         Math.round(totals[n+'Diff']/1000)+'s different').join('\n') +
       '\n' + (pair ? syncMessage || 'Paired locally · pending upload' : 'Local only');
   }
@@ -1150,6 +1151,11 @@
     btn.addEventListener('click',()=>{
       State.manualMuteActive = !State.manualMuteActive;
       State.manualOverrideUntil = 0;
+      try {
+        if (State.manualMuteActive) sessionStorage.setItem(manualKey,'1');
+        else sessionStorage.removeItem(manualKey);
+      } catch {}
+      if (State.manualMuteActive && State.videoRef) holdManualMute(State.videoRef);
       syncManualButton();
       if (S.passiveLogging) { passiveEvent(State.manualMuteActive ? 'manual_mute_on' : 'manual_mute_off'); schedulePassiveFlush(); }
       log(`Manual mute ${State.manualMuteActive?'ENABLED':'DISABLED'}`);
@@ -1259,7 +1265,7 @@
       _passiveFlushTimer = null;
       if (!clearing && _passiveDirty) {
         kvSet(PASSIVE_LOG_KEY, State.passiveLog);
-        kvSet(PASSIVE_META_KEY, { sessionStart: State.passiveSessionStart, version: '5.1.0' });
+        kvSet(PASSIVE_META_KEY, { sessionStart: State.passiveSessionStart, version: '5.1.1' });
         _passiveDirty = false;
       }
     }, 10000);
@@ -1280,7 +1286,7 @@
       .filter(r => r.event === 'boundary')
       .map(r => ({ type: r.type, t: r.t, trigger: r.trigger }));
     const report = {
-      version: '5.1.0',
+      version: '5.1.1',
       format: 'passive_log',
       sessionStart: new Date(State.passiveSessionStart).toISOString(),
       savedAt: new Date().toISOString(),
@@ -1298,7 +1304,7 @@
     const pad = n => String(n).padStart(2, '0');
     const d = new Date(State.passiveSessionStart);
     const n = new Date();
-    const name = `yttp_passive_${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}-${pad(n.getHours())}${pad(n.getMinutes())}_v5.1.0.json`;
+    const name = `yttp_passive_${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}-${pad(n.getHours())}${pad(n.getMinutes())}_v5.1.1.json`;
     downloadText(name, JSON.stringify(report, null, 2));
     log('Passive log auto-saved:', name, `(${State.passiveLog.length} entries)`);
   }
@@ -1328,6 +1334,32 @@
     btn.style.background = State.manualMuteActive ? '#8b0000' : '#444';
   }
 
+  // Player resets and native unmute events must never release the explicit speaker lock.
+  function holdManualMute(video) {
+    if (audio?.video === video) {
+      const a = audio;
+      const restore = a.frame || !a.hard;
+      if (a.frame) cancelAnimationFrame(a.frame);
+      a.frame = 0;
+      a.hard = a.expectedMute = true;
+      if (!video.muted) video.muted = true;
+      if (restore) video.volume = a.volume;
+      a.volume = a.expected = video.volume;
+    } else if (!video.muted) {
+      audio = {video, hard:true, expectedMute:true, volume:video.volume, expected:video.volume};
+      video.muted = true;
+    }
+  }
+
+  function onVolumeChange(event) {
+    const video = event.currentTarget;
+    if (State.manualMuteActive) {
+      if (!video.muted) holdManualMute(video);
+      return;
+    }
+    reconcileAudio();
+  }
+
   function reconcileAudio() {
     if (!audio) return;
     const a = audio, v = a.video;
@@ -1345,9 +1377,7 @@
       audio = null;
       if (!a.hard && !changedVolume) v.volume = a.volume;
     }
-    if (!v.muted) {
-      State.manualMuteActive = false;
-      syncManualButton();
+    if (!v.muted && !State.manualMuteActive) {
       State.manualOverrideUntil = Date.now() + S.manualOverrideMs;
     }
   }
@@ -1383,6 +1413,7 @@
   });
 
   function applyMute(video, shouldMute) {
+    if (State.manualMuteActive) return holdManualMute(video);
     reconcileAudio();
     if (audio && audio.video !== video) releaseAudio();
     if (!shouldMute) return releaseAudio(State.enabled);
@@ -1499,11 +1530,11 @@
       }
     }
     if (video === State.videoRef) return;
-    State.videoRef?.removeEventListener('volumechange', reconcileAudio);
+    State.videoRef?.removeEventListener('volumechange', onVolumeChange);
     if (audio?.video !== video) releaseAudio();
     State.videoRef = video;
     if (!video) return;
-    video.addEventListener('volumechange', reconcileAudio);
+    video.addEventListener('volumechange', onVolumeChange);
     if (restorePending) {
       restorePending = false;
       try {
@@ -1681,7 +1712,7 @@
       if (!lastSnap || lastSnap.autoMuted !== State.autoMuted || elapsed - lastSnap.elapsed >= 5000) {
         State.tuningSnapshots.push({
           elapsed, ts: nowStr(), confidence, muted: decision.shouldMute, autoMuted: State.autoMuted, phase: State.phase,
-          reason: decision.reason,
+          reason: decision.reason, autoReason: automatic.reason, manualHold: State.manualMuteActive,
           signals: signals.map(s => ({source:s.source, weight:s.weight, match:s.match})),
           caption: truncate(ccText, 200),
           adLock: t < State.adLockUntil,
@@ -1703,7 +1734,8 @@
     const {video,captionWindow}=detectNodes();
     bindPlayer(video, captionWindow);
     if (!video) { previous = null; updateHUDText('Waiting for player…',0,[],false); return; }
-    reconcileAudio();
+    if (State.manualMuteActive) holdManualMute(video);
+    else reconcileAudio();
     if (video.paused || video.seeking || video.readyState < 2) {
       previous = null;
       State.lastCcSeenMs = State.noCcConsec = 0;
@@ -1783,7 +1815,7 @@
       NS._lastUrl = location.href;
       log('Route change →', NS._lastUrl);
       if (!State.manualMuteActive) bindPlayer(null, null);
-      else State.videoRef?.removeEventListener('volumechange', reconcileAudio);
+      else State.videoRef?.removeEventListener('volumechange', onVolumeChange);
       _cacheValidUntil = 0;
       State.reset(true);
       resetShadow();
@@ -2040,7 +2072,7 @@
     dialog.style.cssText = 'background:#111;color:#fff;border:1px solid #333;border-radius:10px;padding:20px;max-width:480px;width:90vw;font:13px/1.5 system-ui,sans-serif;box-shadow:0 10px 30px rgba(0,0,0,.5)';
     const snaps = State.tuningSnapshots;
     const flags = State.tuningFlags;
-    const mutedCount = snaps.filter(s => s.muted).length;
+    const mutedCount = snaps.filter(s => s.autoMuted).length;
     const mutePercent = snaps.length ? Math.round((mutedCount / snaps.length) * 100) : 0;
     const avgConf = snaps.length ? Math.round(snaps.reduce((a, s) => a + s.confidence, 0) / snaps.length) : 0;
     const durationSec = Math.round((Date.now() - State.tuningStartMs) / 1000);
@@ -2051,7 +2083,7 @@
       '<div style="font-weight:700;font-size:16px;margin-bottom:12px;">Tuning Session Complete</div>' +
       '<div style="background:#0d1117;border-radius:8px;padding:10px;margin-bottom:14px;font-size:12px;line-height:1.8;">' +
         '<div>Duration: <b>' + Math.floor(durationSec / 60) + 'm ' + (durationSec % 60) + 's</b></div>' +
-        '<div>Snapshots: <b>' + snaps.length + '</b> | Muted: <b>' + mutePercent + '%</b> | Avg confidence: <b>' + avgConf + '</b></div>' +
+        '<div>Snapshots: <b>' + snaps.length + '</b> | Predicted ad: <b>' + mutePercent + '%</b> | Avg confidence: <b>' + avgConf + '</b></div>' +
         '<div>Flags: <b>' + flags.length + '</b> (FP: ' + fpCount + ', FN: ' + fnCount + ')</div>' +
       '</div>' +
       '<details style="margin-bottom:10px"><summary style="cursor:pointer">Optional feedback</summary><div>' +
@@ -2095,9 +2127,9 @@
     const captions = State.tuningCaptions;
     const snaps = State.tuningSnapshots;
     const flags = State.tuningFlags;
-    const mutedCount = snaps.filter(s => s.muted).length;
+    const mutedCount = snaps.filter(s => s.autoMuted).length;
     const report = {
-      version: '5.1.0',
+      version: '5.1.1',
       reportType: 'tuning_session',
       sessionId: 'tuning-' + new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19),
       startTime: new Date(State.tuningStartMs).toISOString(),
@@ -2115,6 +2147,7 @@
       userFeedback: { hadCommercials: hadAds, incorrectStateLocation: errorLoc, notes },
       stats: {
         totalSnapshots: snaps.length,
+        manualHoldSnapshots: snaps.filter(s => s.manualHold).length,
         mutedSnapshots: mutedCount,
         mutePercent: snaps.length ? Math.round((mutedCount / snaps.length) * 100) : 0,
         avgConfidence: snaps.length ? Math.round(snaps.reduce((a, s) => a + s.confidence, 0) / snaps.length) : 0,
@@ -2316,7 +2349,7 @@
 
     panel.innerHTML = _html(`
       <div style="display:flex;align-items:center;gap:8px;padding:10px 12px;border-bottom:1px solid #333;">
-        <div style="font-weight:600;font-size:14px;">YTTV Auto-Mute v5.1.0 — Settings</div>
+        <div style="font-weight:600;font-size:14px;">YTTV Auto-Mute v5.1.1 — Settings</div>
         <div style="margin-left:auto;display:flex;gap:8px;">
           <button id="yttp-save" style="${btnS}">Save & Apply</button>
           <button id="yttp-close" style="${btnS};background:#444">Close</button>
@@ -2386,7 +2419,7 @@
     };
     panel.querySelector('#reset').onclick = () => { if (!confirm('Reset to defaults?')) return; S = { ...DEFAULTS }; PhraseIndex.rebuild(S); saveSettings(S); applySettings(true); NS.panelEl.remove(); NS.panelEl = null; togglePanel(); };
     panel.querySelector('#clearCache').onclick = () => { if (!confirm('Clear ALL cached data? This removes settings, logs, feedback, and stale entries from old versions. The page will reload with fresh defaults.')) return; clearing = true; stopPassiveSaveTimer(); clearTimeout(_logFlushTimer);
-      try { sessionStorage.removeItem(MUTE_PERSIST_KEY); } catch {}
+      try { sessionStorage.removeItem(MUTE_PERSIST_KEY); sessionStorage.removeItem(manualKey); } catch {}
       const n = kvClearAll(); window._captions_log = []; _feedbackLog = []; log(`Cleared ${n} storage entries`); location.reload(); };
     const _tuneBtn = panel.querySelector('#startTuning');
     if (_tuneBtn) {
@@ -2442,7 +2475,9 @@
   applySettings(false);
 
   // Restore mute state across page reloads — prevents unmuted ads on restart
+  const manualKey = 'yttv_manual_hold';
   State.manualMuteActive = S.startMuted;
+  try { State.manualMuteActive ||= sessionStorage.getItem(manualKey) === '1'; } catch {}
   State.reset(false);
   startLoop();
 
@@ -2454,7 +2489,7 @@
       State.passiveSessionStart = Date.now();
       State.passiveLog = [];
     }
-    passiveEvent('session_start', { version: '5.1.0', url: location.href });
+    passiveEvent('session_start', { version: '5.1.1', url: location.href });
     schedulePassiveFlush();
   }
   startPassiveSaveTimer();
@@ -2471,9 +2506,9 @@
     if (S.passiveLogging) {
       passiveEvent('session_end');
       kvSet(PASSIVE_LOG_KEY, State.passiveLog);
-      kvSet(PASSIVE_META_KEY, { sessionStart: State.passiveSessionStart, version: '5.1.0' });
+      kvSet(PASSIVE_META_KEY, { sessionStart: State.passiveSessionStart, version: '5.1.1' });
       passiveAutoSave();
     }
   });
-  log('Booted v5.1.0',{signals:SignalCollector.signals.length,phraseCategories:Object.keys(PhraseIndex.lists).length,confidenceThreshold:S.confidenceThreshold,hideCaptions:S.hideCaptions,confidenceMeter:S.showConfidenceMeter,hudSlider:S.showHudSlider});
+  log('Booted v5.1.1',{signals:SignalCollector.signals.length,phraseCategories:Object.keys(PhraseIndex.lists).length,confidenceThreshold:S.confidenceThreshold,hideCaptions:S.hideCaptions,confidenceMeter:S.showConfidenceMeter,hudSlider:S.showHudSlider});
 })();
