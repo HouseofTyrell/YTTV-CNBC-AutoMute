@@ -20,11 +20,19 @@ The session display and overnight report count gaps bridged and delayed releases
 
 The script stores up to 4,096 local hashes of six-word caption fragments for 30 days. Two overlapping matches can recognize a repeated caption despite punctuation or line-boundary changes. Sources include the active player's ad marker, a strong ad phrase with supporting commercial evidence, and your flags. Automatic examples wait two minutes before matching. A correction marking a show as program blocks those fragments. **Forget fingerprints** clears this library. The optional exact-caption correction feature remains separate and can affect production if enabled.
 
-### Pair one viewing browser
+### Pair each viewing browser
 
 1. Keep the report VM and viewing device on the same LAN. Use a userscript manager that supports GM storage and GM_xmlhttpRequest. Approve the local network grant when updating.
 2. Open the private file `~/.local/share/yttv/pairing.txt` on the report VM. Copy its contents into **Pair or disconnect overnight reports**. Keep this key out of GitHub, issue reports and settings exports.
 3. Check for **Received by server**. **Send summary now** retries immediately. Enter a blank key to disconnect. Use one active viewing tab per browser profile to avoid overlapping counts or competing uploads.
+
+### Separate reports for multiple PCs
+
+The collector groups encrypted uploads by the LAN address it sees. It stores a pseudonymous source ID derived with a private random key in `source.key`. Reports and the database omit raw addresses. Keep this key on the VM across upgrades. Optionally map a source ID to a short display name in `sources.json` beside the database, for example `{"0123456789abcdef":"Gaming PC"}`. Names may contain letters, numbers, spaces, periods, underscores and hyphens.
+
+The combined `latest.md` links to dated reports for each source with separate activity, manual hold, mode comparisons and individual flags. Concurrent playback contributes time for each PC. Older uploads without a source remain unassigned. No threshold changes or fingerprint transfers happen automatically.
+
+These are device groupings on a direct LAN. A new DHCP address splits history, a reused address can change which PC a label represents and devices behind a shared proxy can appear together. No channel, title or viewing URL is collected. A PC switching programs keeps the same source label.
 
 Version 5.1.2 adds script manual hold and the video element’s muted property at batch creation (1 on, 0 off, -1 for no player). These values cannot show system or tab volume. Each encrypted summary includes sampled playback milliseconds under manual hold, separate correction and flag-only counts, and the combined number of flags while held. Older uploads remain valid with status unknown. Use **Send summary now** for an immediate snapshot.
 
