@@ -2,7 +2,7 @@
 // @name         YTTV Auto-Mute (v5.1.0)
 // @namespace    http://tampermonkey.net/
 // @description  Mute YouTube TV commercial breaks using captions and player signals. Includes optional start muted and local diagnostics.
-// @version      5.3.0
+// @version      5.4.0
 // @updateURL    https://raw.githubusercontent.com/HouseofTyrell/YTTV-CNBC-AutoMute/main/youtubetv-auto-mute.user.js
 // @downloadURL  https://raw.githubusercontent.com/HouseofTyrell/YTTV-CNBC-AutoMute/main/youtubetv-auto-mute.user.js
 // @match        https://tv.youtube.com/watch/*
@@ -871,6 +871,88 @@
     kvSet(fpKey,[...library]);
     dirty = false;
   }
+  // Only canonical names cross the LAN. Ignore guide tiles, caption text and free-form titles.
+  const networks = 'ABC|ABC News Live|ACC Network|AMC|Animal Planet|BBC America|BBC News|BET|Big Ten Network|Bloomberg TV|Bravo|CBS|CBS News|CBS Sports Network|CNBC|CNBC World|CNN|CNN International|Cartoon Network|Cheddar News|Comedy Central|Court TV|Discovery|Disney Channel|Disney Junior|Disney XD|E!|ESPN|ESPN2|ESPNews|ESPNU|ESPN Deportes|ESPN 4K|FOX|FOX 4K|FS1|FS2|FX|FXM|FXX|Food Network|Fox Business|Fox News|Fox Weather|Freeform|Golf Channel|HGTV|HLN|Hallmark Channel|ID|ION|MLB Network|MSNBC|MS NOW|MTV|MotorTrend|NBA TV|NBC|NBC 4K|NBC News NOW|NBC Sports|NFL Network|NFL RedZone|NHL Network|Nat Geo Wild|National Geographic|NewsNation|Nick Jr|Nickelodeon|OWN|Oxygen|PBS|PBS Kids|Paramount Network|SEC Network|SNY|SYFY|Smithsonian Channel|TBS|TCM|TLC|TNT|TV Land|Telemundo|Tennis Channel|The CW|The Weather Channel|Travel Channel|USA Network|Univision|VH1|We TV|truTV|beIN Sports|NFL Sunday Ticket'.split('|');
+  const networkKey = value => value.toUpperCase().replace(/[^A-Z0-9]/g,'');
+  const networkNames = new Map(networks.map(name=>[networkKey(name),name]));
+  for (const [alias,name] of Object.entries({
+    FOXSPORTS1:'FS1',FOXSPORTS2:'FS2',FOXNEWSCHANNEL:'Fox News',FOXBUSINESSNETWORK:'Fox Business',
+    BTN:'Big Ten Network',ACCN:'ACC Network',SECN:'SEC Network',NATGEO:'National Geographic',
+    USA:'USA Network',CW:'The CW',KUSA:'NBC',KCNC:'CBS',KDVR:'FOX',KMGH:'ABC',
+    NBC9NEWS:'NBC','9NEWS':'NBC','CBS COLORADO':'CBS',DENVER7:'ABC',FOX31:'FOX'
+  })) networkNames.set(networkKey(alias),name);
+  function networkName(value) {
+    if (typeof value !== 'string' || value.length > 90) return;
+    const label = value.trim().replace(/^(?:watch |network[: ]+|channel[: ]+|logo for )/i,'')
+      .replace(/\s+(?:logo|live stream|HD)$/i,'').trim();
+    if (networkKey(label) === 'E' && label !== 'E!') return;
+    const affiliate = label.match(/^(ABC|NBC|CBS|FOX|PBS|THE CW)(?:\s*[-(·]?\s*[KW][A-Z]{2,4}(?:-TV)?\)?|\s*\d{1,2})$/i);
+    return networkNames.get(networkKey(affiliate ? affiliate[1] : label));
+  }
+  function detectChannel(video) {
+    const player = video?.closest('.html5-video-player');
+    if (!player || !location.pathname.startsWith('/watch')) return 'Unknown';
+    const found = new Set();
+    const consider = value => {
+      const name = networkName(value);
+      if (name) found.add(name);
+    };
+    const fields = ['data-network-name','data-channel-name','data-network','data-channel'];
+    const inspect = el => {
+      if (el.closest('[hidden],[aria-hidden="true"],[role="listbox"],[role="grid"],.caption-window,.ytp-ce-element,.ytp-videowall-still')) return;
+      for (const key of fields) consider(el.getAttribute(key));
+      for (const key of ['aria-label','title','alt']) consider(el.getAttribute(key));
+      if (el.childElementCount === 0) consider(el.textContent);
+    };
+    for (const el of [player, video]) for (const key of fields) consider(el.getAttribute(key));
+    const selector = '[data-network-name],[data-channel-name],[data-network],[data-channel],'+
+      '[class*="network-name"],[class*="channel-name"],[class*="network-logo"],[class*="channel-logo"],'+
+      '[class*="network-logo"] img,[class*="channel-logo"] img,.ytp-title-channel, .ytp-title img[alt]';
+    const scope = player.closest('ytv-player-page,ytv-watch-page,ytlr-watch-page') || player;
+    for (const el of scope.querySelectorAll(selector)) {
+      if (!el.closest('a[href*="/watch"],[class*="guide-"],[class*="recommend"],[class*="carousel"]')) inspect(el);
+    }
+    if (!found.size) {
+      for (const el of player.querySelectorAll('img[alt],[aria-label^="Network:"],[aria-label^="Channel:"],.ytp-title-link'))
+        if (!el.closest('a[href*="/watch/"],[class*="suggest"],[class*="related"]')) inspect(el);
+    }
+    if (!found.size) {
+      try { consider(player.getVideoData?.()?.author); } catch {}
+      const media = navigator.mediaSession?.metadata;
+      consider(media?.artist);
+      consider(media?.album);
+      for (const el of document.head.querySelectorAll('meta[itemprop="channelName"],meta[name="author"],meta[property="og:video:network"]'))
+        consider(el.content);
+      for (const part of document.title.split(/\s+(?:[-–—|·])\s+/)) consider(part);
+    }
+    return found.size === 1 ? [...found][0] : 'Unknown';
+  }
+  let channel = 'Unknown', channelOverride = '', nextChannelCheck = 0, blockedChannel = '';
+  let unblockAt = 0;
+  let sealed = [];
+  function sealMetrics(probe=false) {
+    if (!paired() || !(pending.watched || pending.flags || probe)) return;
+    const metrics = {...pending,activeTuning:Number(Date.now()<activeUntil),
+      manualHold:Number(State.manualMuteActive),playerMuted:State.videoRef ? Number(State.videoRef.muted) : -1};
+    sealed.push({channel,stamp:Math.floor(Date.now()/1000),metrics});
+    if (sealed.length>288) sealed.shift();
+    pending = emptyMetrics();
+  }
+  function setChannel(next) {
+    if (next === channel) return;
+    sealMetrics();
+    channel = next;
+    // Never count an interval spanning a channel boundary or score the prior channel's frame.
+    previous = lastEvaluation = null;
+  }
+  function refreshChannel(force=false) {
+    if (!S.shadowMode || (!force && Date.now()<nextChannelCheck)) return;
+    nextChannelCheck = Date.now()+1000;
+    let next = 'Unknown';
+    try { next = detectChannel(State.videoRef); } catch {}
+    if (Date.now() >= unblockAt || (next !== 'Unknown' && next !== blockedChannel)) blockedChannel = '';
+    setChannel(channelOverride || (next === blockedChannel ? 'Unknown' : next));
+  }
   function emptyMetrics() {
     const m = {activeMs:0, watched:0, matches:0, flags:0, manualMs:0, corrections:0, softFlags:0, manualFlags:0};
     for (const name of Object.keys(holdLimits))
@@ -1030,6 +1112,7 @@
     setReview(true);
     if (!S.shadowMode) return null;
     const video = State.videoRef;
+    refreshChannel(true);
     const valid = previous && lastEvaluation && at>=lastSample && at-lastSample<=3000 &&
       video?.isConnected && !video.paused && !video.seeking && video.readyState>=2;
     // Whitelist numeric weights and signal names. Never send raw matches, captions or URLs.
@@ -1043,17 +1126,17 @@
       signals:valid ? lastEvaluation.signals.map(({source,weight})=>[source,weight]) : []
     };
     if (paired()) {
-      pendingFlags.push(snapshot);
+      pendingFlags.push({channel, snapshot});
       setTimeout(()=>syncShadow(),250);
     }
-    if (!valid) return snapshot;
+    if (!valid) return {...snapshot,channel};
     add('flags');
     add(soft ? 'softFlags' : 'corrections');
     if (State.manualMuteActive) add('manualFlags');
     modes.forEach((name,i)=>{ if (previous[i] === !wasMuted) add(name+'Correct'); });
     remember(tokens(text),wasMuted ? 'program' : 'ad');
     saveLibrary();
-    return snapshot;
+    return {...snapshot,channel};
   }
   let sending = false, syncMessage = '';
   const hex = bytes => Array.from(bytes,x=>x.toString(16).padStart(2,'0')).join('');
@@ -1062,7 +1145,7 @@
     if (!el) return;
     const recent=_feedbackLog.slice(-50).filter(f=>f.snapshot).slice(-10).reverse();
     el.textContent = recent.map(({snapshot:f})=>{
-      const header = new Date(f.at).toLocaleTimeString()+' · '+f.kind+' · labeled '+f.expected+
+      const header = new Date(f.at).toLocaleTimeString()+' · '+(f.channel || 'Unknown')+' · '+f.kind+' · labeled '+f.expected+
         ' · '+f.override+' · player '+(['unmuted','muted'][f.player] || 'unknown');
       if (f.age < 0) return header+'\nNo recent prediction';
       const lines = modes.filter(name=>f.modes[name]).map(name=>{
@@ -1078,7 +1161,9 @@
   function updateSummary() {
     const el = NS.panelEl?.querySelector('#shadowStats');
     if (!el) return;
-    el.textContent = (S.shadowMode ? 'Session' : 'Off') + ' · ' + Math.round(totals.watched/1000) +
+    const picker = NS.panelEl.querySelector('#reportChannel');
+    if (picker) picker.value = channelOverride;
+    el.textContent = 'Channel · '+channel+(channelOverride?' (manual)':' (auto)')+'\n'+(S.shadowMode ? 'Session' : 'Off') + ' · ' + Math.round(totals.watched/1000) +
       's observed · ' + totals.matches + ' repeat hits · ' + totals.flags + ' flags\n' +
       'Manual hold ' + (State.manualMuteActive ? 'on' : 'off') + ' · ' +
       Math.round(totals.manualMs/1000) + 's held · ' + totals.manualFlags + ' flags while held\n' +
@@ -1092,8 +1177,10 @@
   async function syncShadow(probe=false) {
     saveLibrary();
     if (!paired() || sending || clearing) return;
+    if (probe) refreshChannel(true);
     if (kvGet(pairKey,'') !== pair) {
       pair = '';
+      sealed = [];
       pendingFlags = [];
       pending = emptyMetrics();
       updateSummary();
@@ -1104,18 +1191,12 @@
     try {
       const now = Math.floor(Date.now()/1000);
       const queue = kvGet(queueKey,[]).filter(x=>x.stamp>=now-86300);
-      if (pending.watched || pending.flags || probe) {
+      sealMetrics(probe);
+      for (const item of sealed) queue.push({id:hex(crypto.getRandomValues(new Uint8Array(16))),...item});
+      sealed = [];
+      for (const {channel, snapshot} of pendingFlags) {
         const id = hex(crypto.getRandomValues(new Uint8Array(16)));
-        // Snapshot at batch creation so retries retain the original state.
-        pending.activeTuning = Number(Date.now() < activeUntil);
-        pending.manualHold = Number(State.manualMuteActive);
-        pending.playerMuted = State.videoRef ? Number(State.videoRef.muted) : -1;
-        queue.push({id,stamp:now,metrics:pending});
-        pending = emptyMetrics();
-      }
-      for (const snapshot of pendingFlags) {
-        const id = hex(crypto.getRandomValues(new Uint8Array(16)));
-        queue.push({id,stamp:Math.floor(snapshot.at/1000),snapshot});
+        queue.push({id,channel,stamp:Math.floor(snapshot.at/1000),snapshot});
       }
       pendingFlags = [];
       while (queue.length>288) queue.shift();
@@ -1156,6 +1237,7 @@
     const next = value.trim().toLowerCase();
     if (next && !/^[a-f0-9]{64}$/.test(next)) return alert('Invalid pairing key.');
     if (next !== pair) {
+      sealed = [];
       pendingFlags = [];
       kvSet(queueKey,[]);
       pending = emptyMetrics();
@@ -1445,7 +1527,7 @@
       _passiveFlushTimer = null;
       if (!clearing && _passiveDirty) {
         kvSet(PASSIVE_LOG_KEY, State.passiveLog);
-        kvSet(PASSIVE_META_KEY, { sessionStart: State.passiveSessionStart, version: '5.3.0' });
+        kvSet(PASSIVE_META_KEY, { sessionStart: State.passiveSessionStart, version: '5.4.0' });
         _passiveDirty = false;
       }
     }, 10000);
@@ -1466,7 +1548,7 @@
       .filter(r => r.event === 'boundary')
       .map(r => ({ type: r.type, t: r.t, trigger: r.trigger }));
     const report = {
-      version: '5.3.0',
+      version: '5.4.0',
       format: 'passive_log',
       sessionStart: new Date(State.passiveSessionStart).toISOString(),
       savedAt: new Date().toISOString(),
@@ -1484,7 +1566,7 @@
     const pad = n => String(n).padStart(2, '0');
     const d = new Date(State.passiveSessionStart);
     const n = new Date();
-    const name = `yttp_passive_${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}-${pad(n.getHours())}${pad(n.getMinutes())}_v5.3.0.json`;
+    const name = `yttp_passive_${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}-${pad(n.getHours())}${pad(n.getMinutes())}_v5.4.0.json`;
     downloadText(name, JSON.stringify(report, null, 2));
     log('Passive log auto-saved:', name, `(${State.passiveLog.length} entries)`);
   }
@@ -1910,6 +1992,7 @@
     // Keep the release delay out of the detector's lock, votes and next decision.
     const base = decide(confidence, signals, fresh, newLine, unavailable);
     const record = modeRecord(base,confidence,S.confidenceThreshold,State,0,t);
+    refreshChannel();
     const production = breakHold('hold15',record,signals,newLine,t);
     State.autoMuted = production.mute;
     if (production.mute && !base.shouldMute) State.phase = 'suspected return';
@@ -2046,6 +2129,14 @@
   function watchRouteChanges() {
     function onRouteChange() {
       if (NS._lastUrl === location.href) return;
+      const watchKey = url => url.pathname + '?' + (url.searchParams.get('v') || '');
+      if (NS._lastUrl && watchKey(new URL(NS._lastUrl)) !== watchKey(new URL(location.href))) {
+        unblockAt = Date.now()+5000;
+        blockedChannel = channelOverride ? '' : channel;
+        channelOverride = '';
+        setChannel('Unknown');
+        nextChannelCheck = 0;
+      }
       NS._lastUrl = location.href;
       log('Route change →', NS._lastUrl);
       if (!State.manualMuteActive) bindPlayer(null, null);
@@ -2397,7 +2488,7 @@
     const flags = State.tuningFlags;
     const mutedCount = snaps.filter(s => s.autoMuted).length;
     const report = {
-      version: '5.3.0',
+      version: '5.4.0',
       reportType: 'tuning_session',
       sessionId: 'tuning-' + new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19),
       startTime: new Date(State.tuningStartMs).toISOString(),
@@ -2579,6 +2670,9 @@
         <pre id="flagSnapshots" style="white-space:pre-wrap;line-height:1.6;overflow-wrap:anywhere"></pre>
       </details>
       <details><summary style="cursor:pointer" id="shadowTitle">Shadow results and overnight reports</summary>
+        <label>Channel for this watch
+          <select id="reportChannel"><option value="">Auto</option></select>
+        </label>
         <pre id="shadowStats" style="white-space:pre-wrap;line-height:1.6"></pre>
         <div style="display:grid;gap:8px">
           ${menuBtn('pairServer','Pair or disconnect overnight reports','')}
@@ -2621,7 +2715,7 @@
 
     panel.innerHTML = _html(`
       <div style="display:flex;align-items:center;gap:8px;padding:10px 12px;border-bottom:1px solid #333;">
-        <div style="font-weight:600;font-size:14px;">YTTV Auto-Mute v5.3.0 — Settings</div>
+        <div style="font-weight:600;font-size:14px;">YTTV Auto-Mute v5.4.0 — Settings</div>
         <div style="margin-left:auto;display:flex;gap:8px;">
           <button id="yttp-save" style="${btnS}">Save & Apply</button>
           <button id="yttp-close" style="${btnS};background:#444">Close</button>
@@ -2654,7 +2748,16 @@
     });
 
     panel.querySelector('#flagTitle').onclick = showFlagSnapshots;
-    panel.querySelector('#shadowTitle').onclick = updateSummary;
+    const picker = panel.querySelector('#reportChannel');
+    for (const name of networks) picker.add(new Option(name,name));
+    picker.value = channelOverride;
+    picker.onchange = () => {
+      channelOverride = networks.includes(picker.value) ? picker.value : '';
+      refreshChannel(true);
+      updateSummary();
+      syncShadow(true);
+    };
+    panel.querySelector('#shadowTitle').onclick = () => { refreshChannel(true); updateSummary(); };
     panel.querySelector('#pairServer').onclick = pairServer;
     panel.querySelector('#syncServer').onclick = () => pair ? syncShadow(true) : pairServer();
     panel.querySelector('#forgetAds').onclick = () => {
@@ -2765,7 +2868,7 @@
       State.passiveSessionStart = Date.now();
       State.passiveLog = [];
     }
-    passiveEvent('session_start', { version: '5.3.0', url: location.href });
+    passiveEvent('session_start', { version: '5.4.0', url: location.href });
     schedulePassiveFlush();
   }
   startPassiveSaveTimer();
@@ -2782,9 +2885,9 @@
     if (S.passiveLogging) {
       passiveEvent('session_end');
       kvSet(PASSIVE_LOG_KEY, State.passiveLog);
-      kvSet(PASSIVE_META_KEY, { sessionStart: State.passiveSessionStart, version: '5.3.0' });
+      kvSet(PASSIVE_META_KEY, { sessionStart: State.passiveSessionStart, version: '5.4.0' });
       passiveAutoSave();
     }
   });
-  log('Booted v5.3.0',{signals:SignalCollector.signals.length,phraseCategories:Object.keys(PhraseIndex.lists).length,confidenceThreshold:S.confidenceThreshold,hideCaptions:S.hideCaptions,confidenceMeter:S.showConfidenceMeter,hudSlider:S.showHudSlider});
+  log('Booted v5.4.0',{signals:SignalCollector.signals.length,phraseCategories:Object.keys(PhraseIndex.lists).length,confidenceThreshold:S.confidenceThreshold,hideCaptions:S.hideCaptions,confidenceMeter:S.showConfidenceMeter,hudSlider:S.showHudSlider});
 })();
