@@ -337,6 +337,37 @@ class Nightly(unittest.TestCase):
             with patch.dict(self.metrics,bad), self.assertRaises(ValueError):
                 nightly.accept(self.packet())
 
+    def test_missed_cutout_is_scored_at_release_and_keeps_click_time(self):
+        flag = self.example_flag()
+        flag.update(kind='cutout', expected='show', override='auto', hold=False, age=150,
+                    endedAt=flag['at']-60000, durationMs=18823,
+                    mutedMs=dict.fromkeys(nightly.MODES543, 0))
+        for name in nightly.MODES543:
+            flag['modes'].setdefault(name, dict(flag['modes']['production']))
+        flag['modes']['production'].update(mute=True, reason='HOLD_WAIT', lock=6)
+        flag['modes']['adaptiveSports'].update(reason='SPORTS_TRACKING', threshold=12, score=24)
+        flag['mutedMs'].update(production=18823, adaptive=18823, legacy520=17175, commentaryGuard=3210)
+        nightly.accept(self.flag_packet(flag))
+        report = '\n'.join(nightly.summarize([], [('Gaming PC · TNT', flag)]))
+        self.assertIn('Missed cutout · labeled show · Gaming PC · TNT', report)
+        self.assertIn('18.823s · ended', report)
+        self.assertIn('flagged 60.0s later', report)
+        self.assertIn('Before release · active · player muted', report)
+        self.assertIn('Production (15s) | mute | no', report)
+        self.assertRegex(report, r'Commentary Guard \| play \| yes .* 3\.210 \|')
+        self.assertRegex(report, r'Adaptive Sports \| play \| yes .* 0\.000 \|')
+        for bad in [dict(kind='flag'), dict(endedAt=flag['at']-60001), dict(endedAt=flag['at']+1),
+                    dict(hold=True), dict(override='mute'), dict(age=-1), dict(age=3001),
+                    dict(expected='ad'), dict(durationMs=0), dict(durationMs='private'), dict(caption='text'),
+                    dict(mutedMs={}), dict(mutedMs=flag['mutedMs'] | {'unknown':42}),
+                    dict(mutedMs=flag['mutedMs'] | {'adaptiveSports':18823}),
+                    dict(mutedMs=flag['mutedMs'] | {'production':18822}),
+                    dict(mutedMs=flag['mutedMs'] | {'commentaryGuard':-1})]:
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                nightly.accept(self.flag_packet(flag | bad))
+        with patch.dict(flag['modes']['production'], mute=False), self.assertRaises(ValueError):
+            nightly.accept(self.flag_packet(flag))
+
     def test_commentary_guard_reports_and_validation(self):
         self.metrics.update(dict.fromkeys(nightly.STATUS_FIELDS + nightly.ACTIVITY_FIELDS +
                                           nightly.HOLD_FIELDS + nightly.FIELDS543, 0))

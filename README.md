@@ -12,7 +12,9 @@ A Tampermonkey/Greasemonkey userscript that automatically mutes advertisements o
 
 **Settings → Tuning → Shadow results and overnight reports** shows the session totals. Local shadow testing is enabled by default. The first three candidates reuse the production signals and score, then track their own lock, votes and decisions. Aggressive lowers the threshold by five points, conservative raises it by five, and adaptive adds 20 points on a repeat fingerprint. Only production controls audio. No settings are promoted automatically.
 
-**Production (v5.4.3)** uses Break Hold 15s, even when shadow testing is off. It starts muting when [v5.2.0](https://github.com/HouseofTyrell/YTTV-CNBC-AutoMute/tree/bac2d1ae3d41666668af0de48a19b4ac76ae5e39) does. When v5.2.0 would release, production waits up to 15 seconds for confirmation. An explicit return, a recognized show correction or a program quorum releases immediately. Two distinct program captions without conflicting ad cues also release the hold. **Unmute show** cancels the wait. Channel changes and playback interruptions reset the hold.
+**Missed cutout (v5.4.4)** lets you flag the most recent automatic mute for 60 seconds after the audio returns. The button appears on the tuning toolbar and in **General** with the mute duration. Use it if you missed part of the show, including a late return from ads. Keep shadow testing on. Update the collector before the userscript so it can accept delayed flags. Pairing and detection settings carry over.
+
+**Production (v5.4.4)** uses Break Hold 15s, even when shadow testing is off. It starts muting when [v5.2.0](https://github.com/HouseofTyrell/YTTV-CNBC-AutoMute/tree/bac2d1ae3d41666668af0de48a19b4ac76ae5e39) does. When v5.2.0 would release, production waits up to 15 seconds for confirmation. An explicit return, a recognized show correction or a program quorum releases immediately. Two distinct program captions without conflicting ad cues also release the hold. **Unmute show** cancels the wait. Channel changes and playback interruptions reset the hold.
 
 **Commentary Guard** is a shadow in v5.4.3. Once Adaptive Sports recognizes recent rolling commentary, this shadow ignores caption loss alone for the first 10 seconds of a gap before starting a new mute. It still honors player ad markers, commercial evidence and existing locks. It keeps its own decision history and 15-second hold when it disagrees. Only production changes playback. A genuine ad with missing captions as its only clue could be heard longer under this rule.
 
@@ -62,7 +64,9 @@ The [VM service files](analysis/systemd) assume a dedicated private address on a
 
 ## Individual flags
 
-With shadow mode on, open **Tuning → Recent flags** to compare the last ten snapshots. Each click records what each mode predicted immediately before feedback. A check means the prediction matched the label inferred from the button you pressed. For a missed ad, mute matches. For a show muted by mistake, play matches. The score appears before the threshold. A player marker, return phrase or existing lock can override the score. The displayed cue weights come from production. The v5.1.6 shadow scores the same input using its own history. Each mode has its own decision history, and Adaptive may add a fingerprint bonus.
+With shadow mode on, open **Tuning → Recent flags** to compare the last ten snapshots. Live flags capture each mode's prediction immediately before feedback. A check means the prediction matched the label inferred from the button you pressed. For a missed ad, mute matches. For a show muted by mistake, play matches. The score appears before the threshold. A player marker, return phrase or existing lock can override the score. The displayed cue weights come from production. The v5.1.6 shadow scores the same input using its own history. Each mode has its own decision history, and Adaptive may add a fingerprint bonus.
+
+**Missed cutout** labels only the final muted sample as show audio. Prediction age is measured at release. Recent flags and the overnight report show when the mute ended and how many seconds each mode would have muted during that interval. Zero means it would have kept playing throughout. A mode can play at the end but still have muted earlier. An entire commercial break is never labeled as show audio from one click.
 
 Paired browsers also queue each snapshot for encrypted upload shortly after the click. The overnight report includes an Individual flags section by click time, with the label, feedback type, review state, manual or automatic audio controls, player mute, prediction age, decision reasons, lock time, votes and weighted cues. Paused playback or predictions older than three seconds are unscored. This information is independent of the aggregate uploads, which are grouped by batch time. Earlier totals cannot be expanded into individual flags.
 
@@ -130,12 +134,13 @@ The score starts at 50. The default threshold is 65. Strong individual signals c
 
 ## Tuning and privacy
 
-Enable **Tuning → Show correction and flag buttons over video** to keep both controls visible during normal viewing. They also appear under General. No timed session is required.
+Enable **Tuning → Show correction and flag buttons over video** to keep the toolbar visible during normal viewing. Its feedback controls also appear under General. No timed session is required.
 
 - **Mute ad / Unmute show** records a correction and switches automatic playback. During manual hold or paused automation the button reads **Mark ad / Mark show** and leaves your audio setting in place.
 - **Flag only** records the opposite of the current automatic prediction without changing audio or the ad lock. Hover to see which error will be recorded.
+- **Missed cutout** records a soft flag once per eligible mute. It leaves playback, locks and fingerprints unchanged. A new mute, channel change, seek or interruption clears the previous opportunity. Manual holds, native mutes, paused automation and mutes already flagged or corrected are excluded.
 
-The **Passive** button starts a 30-minute active tuning window. Either feedback button also starts or renews it. The green **Tuning** countdown returns to Passive after 30 minutes without feedback. Click it to end early. A page reload starts passive. Automatic decisions, mute changes and scoring activity cannot renew this window. Manual mute stays independent.
+The **Passive** button starts a 30-minute active tuning window. Saving feedback also starts or renews it. The green **Tuning** countdown returns to Passive after 30 minutes without feedback. Click it to end early. A page reload starts passive. Automatic decisions, mute changes and scoring activity cannot renew this window. Manual mute stays independent.
 
 The paired overnight report separates active, passive and unknown playback. It includes a second comparison table limited to active time. Both tables describe predictions. Unflagged playback is never a verified correct prediction. The timer is a proxy for attention, not proof of continuous viewing.
 

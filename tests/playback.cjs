@@ -952,3 +952,156 @@ test('Commentary Guard follows production outside commentary and counts complete
   p.advance('and we are back',3000);
   assert.equal(p.w.api.totals.shortMutes,1);
 });
+
+test('Missed cutout scores the last muted frame after commentary returns without changing playback or learning',t=>{
+  const p=commentaryReplay(t,{learnCorrections:true});
+  const {cutoutBtn}=p.ui;
+  assert.equal(cutoutBtn.hidden,true);
+  p.gap(7200);
+  assert.equal(p.video.muted,true);
+  assert.equal(cutoutBtn.hidden,true);
+  p.advance('and we are back',100);
+  assert.equal(cutoutBtn.hidden,false);
+  assert.match(cutoutBtn.textContent,/Missed cutout · 1.5s/);
+  const ended=p.w.Date.now();
+  for(let i=0;i<12;i++) p.advance('private current commentary text with enough words to fingerprint '+i);
+  const before=[p.video.muted,p.video.volume,p.s.adLockUntil,p.s.manualOverrideUntil,p.s.correctionMuteUntil,
+    ...p.w.api.predictions,...p.w.api.library.keys()];
+  cutoutBtn.click();
+  assert.equal(cutoutBtn.hidden,true);
+  const entry=p.saved.yttp_feedback_log[0], snap=entry.snapshot;
+  assert.equal(entry.action,'FALSE_POSITIVE');
+  assert.equal(entry.softFlag,true);
+  assert.equal(snap.kind,'cutout');
+  assert.equal(snap.expected,'show');
+  assert.equal(snap.at-ended,12000);
+  assert.equal(snap.endedAt,ended);
+  assert.equal(snap.age,100);
+  assert.equal(snap.durationMs,1500);
+  assert.equal(snap.mutedMs.production,1500);
+  assert.equal(snap.mutedMs.commentaryGuard,0);
+  assert.equal(snap.mutedMs.adaptiveSports,0);
+  assert.equal(snap.channel,'ABC');
+  assert.equal(snap.player,1);
+  assert.equal(snap.reviewing,true);
+  assert.equal(snap.modes.production.mute,true);
+  assert.equal(snap.modes.commentaryGuard.reason,'COMMENTARY_GAP');
+  assert.equal(snap.signals[0][0],'captionLoss');
+  assert.equal(Object.keys(snap.modes).length,11);
+  assert.ok(!JSON.stringify(entry).includes('private'));
+  assert.deepEqual([p.video.muted,p.video.volume,p.s.adLockUntil,p.s.manualOverrideUntil,p.s.correctionMuteUntil,
+    ...p.w.api.predictions,...p.w.api.library.keys()],before);
+  const totals=p.w.api.totals;
+  assert.equal(totals.flags,1);
+  assert.equal(totals.softFlags,1);
+  assert.equal(totals.corrections,0);
+  assert.equal(totals.productionCorrect,0);
+  assert.equal(totals.commentaryGuardCorrect,1);
+  assert.equal(totals.adaptiveSportsCorrect,1);
+  assert.equal(p.ui.reviewBtn.textContent,'Tuning · 30:00');
+  assert.match(p.ui.feedbackNote.textContent,/Cutout flagged/);
+  p.ui.settingsBtn.click();
+  p.d.querySelector('#flagTitle').click();
+  assert.match(p.d.querySelector('#flagSnapshots').textContent,/Missed cutout.*last muted sample/);
+  p.d.querySelector('#missedCutout').click();
+  assert.equal(totals.flags,1);
+  assert.equal(p.saved.yttp_feedback_log.length,1);
+});
+
+test('a longer mute can be flagged from General after an upload, keeping original TNT predictions and timings',async t=>{
+  const p=player(t,{useTrueMute:false},{},false,{yttv_pair_1:'d'.repeat(64)}),w=p.w;
+  Object.defineProperty(w.crypto,'subtle',{value:require('node:crypto').webcrypto.subtle});
+  w.TextEncoder=TextEncoder;
+  w.GM_xmlhttpRequest=req=>req.onerror();
+  p.video.parentElement.dataset.networkName='TNT';
+  function step(line) { p.video.currentTime++; p.step(line,1000); }
+  step('program');
+  step('back after this');
+  assert.equal(p.video.volume,.01);
+  step('commercial in progress');
+  await w.api.syncShadow();
+  step('private caption');
+  step('private caption two');
+  step('and we are back');
+  assert.equal(p.video.volume,.4);
+  for(let i=0;i<60;i++) step('ordinary show');
+  p.ui.settingsBtn.click();
+  const menu=p.d.querySelector('#missedCutout');
+  assert.equal(menu.style.display,'flex');
+  menu.click();
+  assert.equal(menu.style.display,'none');
+  assert.equal(p.w.api.totals.shortMutes,0);
+  assert.equal(p.w.api.totals.flags,1);
+  await w.api.syncShadow();
+  const queue=p.saved.yttv_outbox_1;
+  const packet=queue.find(x=>x.snapshot);
+  assert.equal(packet.channel,'TNT');
+  assert.equal(packet.snapshot.at-packet.snapshot.endedAt,60000);
+  assert.equal(packet.snapshot.durationMs,4000);
+  assert.equal(packet.snapshot.mutedMs.production,4000);
+  assert.equal(packet.snapshot.player,0);
+  assert.equal(packet.snapshot.reviewing,false);
+  assert.equal(packet.snapshot.modes.production.mute,true);
+  assert.equal(p.video.volume,.4);
+  assert.ok(!JSON.stringify(queue).includes('private'));
+  assert.ok((Buffer.byteLength(JSON.stringify(packet))+28)*2<=8192);
+  assert.equal(queue.find(x=>x.metrics?.flags).metrics.softFlags,1);
+});
+
+test('cutouts expire and never cross a channel, seek, route, interrupted playback or manual control',t=>{
+  for(const action of ['expired','channel','seek','route','pause','gap','manual','disabled','new mute']){
+    const p=sportsReplay(t);
+    p.advance('hello');p.advance('back after this');p.advance('and we are back');
+    assert.equal(p.ui.cutoutBtn.hidden,false,action);
+    if(action==='expired')p.w.Date.now=()=>163001;
+    if(action==='channel')p.video.parentElement.dataset.networkName='TNT';
+    if(action==='seek')p.video.dispatchEvent(new p.w.Event('seeking'));
+    if(action==='route')p.w.history.pushState({},'', '/watch/something_else');
+    if(action==='pause')Object.defineProperty(p.video,'paused',{value:true});
+    if(action==='gap')p.advance('show',3100);
+    if(action==='manual')p.ui.muteBtn.click();
+    if(action==='disabled')p.w.dispatchEvent(new p.w.KeyboardEvent('keydown',{ctrlKey:true,key:'m'}));
+    if(action==='new mute')p.advance('back after this');
+    p.ui.cutoutBtn.click();
+    assert.equal(p.ui.cutoutBtn.hidden,true,action);
+    assert.equal(p.w.api.totals.flags,0,action);
+    assert.equal(p.saved.yttp_feedback_log,undefined,action);
+  }
+});
+
+test('no late flag offered for a manual, native, already corrected or already flagged mute',t=>{
+  for(const action of ['manual','native','corrected','flagged','off','overridden']){
+    const p=sportsReplay(t,{startMuted:action==='manual',shadowMode:action!=='off'});
+    if(action==='native')p.video.muted=true;
+    if(action==='overridden')p.s.manualOverrideUntil=120000;
+    p.advance('ordinary play');p.advance('back after this');
+    if(action==='corrected')p.ui.flagBtn.click();
+    if(action==='flagged')p.ui.softFlagBtn.click();
+    p.advance('and we are back');
+    assert.equal(p.ui.cutoutBtn.hidden,true,action);
+    assert.equal(p.video.muted,action==='native'||action==='manual',action);
+    assert.equal(p.w.api.totals.flags,Number(action==='corrected'||action==='flagged'),action);
+  }
+});
+
+test('a second cutout replaces the first and credits only the final muted sample of a late return',t=>{
+  const p=sportsReplay(t);
+  p.advance('show');p.advance('back after this');p.advance('and we are back');
+  assert.equal(p.ui.cutoutBtn.hidden,false);
+  const start=p.w.Date.now()+1000;
+  p.advance('back after this');
+  assert.equal(p.ui.cutoutBtn.hidden,true);
+  p.advance('>> federal reserve');
+  p.advance('and we are back');
+  assert.equal(p.ui.cutoutBtn.hidden,false);
+  p.ui.cutoutBtn.click();
+  const snap=p.saved.yttp_feedback_log[0].snapshot;
+  assert.equal(snap.endedAt-start,2000);
+  assert.equal(snap.durationMs,2000);
+  assert.equal(snap.modes.production.reason,'HOLD_WAIT');
+  assert.equal(snap.mutedMs.legacy520,1000);
+  assert.equal(snap.modes.legacy520.mute,false);
+  assert.equal(p.w.api.totals.legacy520Correct,1);
+  assert.equal(p.w.api.totals.flags,1);
+  assert.equal(p.w.api.totals.shortMutes,2);
+});

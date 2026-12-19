@@ -97,15 +97,30 @@ def validate_snapshot(s, stamp):
     def number(v, lo, hi):
         return type(v) is int and lo <= v <= hi
 
+    cutout = isinstance(s, dict) and s.get('kind') == 'cutout'
+    fields = set('at kind expected reviewing hold player override age modes signals'.split())
+    if cutout:
+        fields.update(('endedAt', 'durationMs', 'mutedMs'))
     if (not isinstance(s, dict) or
-            set(s) != set('at kind expected reviewing hold player override age modes signals'.split()) or
+            set(s) != fields or
             not number(s['at'], stamp*1000, stamp*1000+999) or
-            s['kind'] not in ('correction', 'flag') or s['expected'] not in ('ad', 'show') or
+            s['kind'] not in ('correction', 'flag', 'cutout') or s['expected'] not in ('ad', 'show') or
             type(s['reviewing']) is not bool or type(s['hold']) is not bool or
             not number(s['player'], -1, 1) or s['override'] not in ('manual','paused','unmute','mute','auto') or
             not number(s['age'], -1, 3000) or not isinstance(s['modes'], dict) or
             not isinstance(s['signals'], list) or len(s['signals']) > len(SIGNALS)):
         raise ValueError()
+    if cutout:
+        # The click time is separate from the historical prediction. Age is
+        # measured at release, just before the new unmuted decision took effect.
+        ms = s['mutedMs']
+        if (s['expected'] != 'show' or s['hold'] or s['override'] != 'auto' or s['player'] == -1 or
+                not number(s['endedAt'], s['at']-60000, s['at']) or
+                not number(s['durationMs'], 1, 86400000) or not 0 <= s['age'] <= s['durationMs'] or
+                set(s['modes']) != set(MODES543) or not isinstance(ms, dict) or set(ms) != set(MODES543) or
+                any(not number(v, 0, s['durationMs']) for v in ms.values()) or
+                ms['production'] != s['durationMs']):
+            raise ValueError()
     if s['age'] == -1:
         if s['modes'] or s['signals']:
             raise ValueError()
@@ -119,6 +134,10 @@ def validate_snapshot(s, stamp):
                 m['reason'] not in REASONS or not number(m['lock'], 0, 240 if name == 'adaptiveSports' else 120) or
                 not number(m['votes'], 0, 6) or not number(m['bonus'], 0, 20) or
                 m['bonus'] not in (0, 20 if name == 'adaptive' else 0)):
+            raise ValueError()
+        if cutout and ((name == 'production' and not m['mute']) or
+                       (m['mute'] and ms[name] < s['age']) or
+                       (not m['mute'] and ms[name] > s['durationMs'] - s['age'])):
             raise ValueError()
         if (m['reason'] in SPORTS_REASONS) != (name == 'adaptiveSports'):
             raise ValueError()
@@ -142,15 +161,27 @@ def flag_lines(s):
     when = dt.datetime.fromtimestamp(s['at']/1000).strftime('%H:%M:%S.%f')[:-3]
     player = {-1:'unknown', 0:'unmuted', 1:'muted'}[s['player']]
     status = 'active' if s['reviewing'] else 'passive'
-    lines = ['', f"### {when} · {s['kind']} · labeled {s['expected']}", '',
-             f"Before feedback · {status} · player {player} · audio control {s['override']}"]
+    cutout = s['kind'] == 'cutout'
+    label = 'Missed cutout' if cutout else s['kind']
+    lines = ['', f"### {when} · {label} · labeled {s['expected']}", '']
+    if cutout:
+        ended = dt.datetime.fromtimestamp(s['endedAt']/1000).strftime('%H:%M:%S.%f')[:-3]
+        lines += [f"Automatic mute lasted {s['durationMs']/1000:.3f}s · ended {ended} · "
+                  f"flagged {(s['at']-s['endedAt'])/1000:.1f}s later",
+                  "Only the last muted sample is labeled. Durations cover the entire mute."]
+    moment = 'Before release' if cutout else 'Before feedback'
+    lines.append(f"{moment} · {status} · player {player} · audio control {s['override']}")
     if s['age'] == -1:
         return lines + ['No recent playback decision. Excluded from comparisons.']
     lines += [f"Prediction age {s['age']} ms", '',
               '| Mode | Prediction | Matches label | Score / threshold | Why |',
               '|---|---|---|---|---|']
+    if cutout:
+        lines[-2] += ' Muted during interval (s) |'
+        lines[-1] += '---|'
     for mode in s['modes']:
         m = s['modes'][mode]
+        duration = f" {s['mutedMs'][mode]/1000:.3f} |" if cutout else ''
         if mode == 'production' and 'legacy520' in s['modes']:
             mode = 'Production (15s)'
         elif mode != 'production':
@@ -168,7 +199,7 @@ def flag_lines(s):
             why.append(f"{m['votes']}/2 return lines")
         elif m['votes']:
             why.append(f"program votes {m['votes']}")
-        lines.append(f"| {mode} | {prediction} | {match} | {m['score']} / {m['threshold']} | {', '.join(why)} |")
+        lines.append(f"| {mode} | {prediction} | {match} | {m['score']} / {m['threshold']} | {', '.join(why)} |{duration}")
     cues = ', '.join(f'{name} {weight:+}' for name, weight in s['signals'])
     return lines + ['', 'Production cues · ' + (cues or 'none')]
 

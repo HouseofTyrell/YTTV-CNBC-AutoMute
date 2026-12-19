@@ -2,7 +2,7 @@
 // @name         YTTV Auto-Mute (v5.1.0)
 // @namespace    http://tampermonkey.net/
 // @description  Mute YouTube TV commercial breaks using captions and player signals. Includes optional start muted and local diagnostics.
-// @version      5.4.3
+// @version      5.4.4
 // @updateURL    https://raw.githubusercontent.com/HouseofTyrell/YTTV-CNBC-AutoMute/main/youtubetv-auto-mute.user.js
 // @downloadURL  https://raw.githubusercontent.com/HouseofTyrell/YTTV-CNBC-AutoMute/main/youtubetv-auto-mute.user.js
 // @match        https://tv.youtube.com/watch/*
@@ -36,7 +36,8 @@
   }catch{}
   Object.assign(NS,{intervalId:null,ccAttachTimer:null,ccObserver:null,
     hudEl:null,panelEl:null,hudText:'',hudTimer:null,hudAnimTimer:null,
-    flagBtn:null,btnContainer:null,settingsBtn:null,muteBtn:null,tuningBtn:null,softFlagBtn:null,addMinBtn:null,_lastUrl:location.href});
+    flagBtn:null,btnContainer:null,settingsBtn:null,muteBtn:null,tuningBtn:null,softFlagBtn:null,
+    cutoutBtn:null,cutoutMenu:null,addMinBtn:null,_lastUrl:location.href});
 
   /* ---------- TRUSTED TYPES POLICY ---------- */
   let _ttPolicy;
@@ -945,7 +946,7 @@
     if (next === channel) return;
     sealMetrics();
     channel = next;
-    guard = shortMute = null;
+    guard = muteRun = recentCutout = null;
     sports = null;
     confirmed = null;
     // Never count an interval spanning a channel boundary or score the prior channel's frame.
@@ -979,9 +980,11 @@
       bonus, lock:Math.max(0, Math.ceil(((decision.reason === 'CC_EXTENSION' ? state.graceUntil : state.adLockUntil)-Math.max(now,Date.now()))/1000)), votes:state.programVotes};
   }
   let previousHold = false, previous, candidates, lastSample, matched, lastKeys, lastHit;
-  let holds, baseline, confirmed = null, sports = null, guard = null, shortMute = null;
+  let holds, baseline, confirmed = null, sports = null, guard = null;
+  let muteRun = null, recentCutout = null;
+  const cutoutWindowMs = 60000;
   function resetHolds() {
-    guard = shortMute = null;
+    guard = muteRun = recentCutout = null;
     holds = Object.fromEntries(Object.keys(holdLimits).map(name => [name,{start:null,votes:0,last:null,muted:false}]));
   }
   function resetShadow() {
@@ -1010,6 +1013,7 @@
   }
   function updateReview() {
     if (!NS.reviewBtn) return;
+    updateCutoutButton();
     const seconds = Math.max(0, Math.ceil((activeUntil-Date.now())/1000));
     const label = seconds ? 'Tuning · ' + Math.floor(seconds/60) + ':' +
       String(seconds%60).padStart(2,'0') : 'Passive';
@@ -1128,7 +1132,7 @@
     if (!continuous || !sports || sports.video!==video || elapsed<0 || elapsed>2500 ||
         !Number.isFinite(position) || video.playbackRate!==1 ||
         (elapsed>=1000 && (advance<100 || Math.abs(advance-elapsed)>=800))) {
-      guard = shortMute = null;
+      guard = muteRun = recentCutout = null;
       sports={video, at:now, position, history:[], lastRoll:0, ready:false, until:0, text:''};
       sports.row=sportsStep(sports,now,0);
     } else if (elapsed>=1000) {
@@ -1177,21 +1181,52 @@
     return result;
   }
 
-  // Count whole predicted mute intervals, including those crossing a sync. A channel
-  // change, interrupted playback or manual correction must not manufacture an ending.
-  function countShortMutes(rows, continuous, now) {
-    if (!continuous) { shortMute=null; return; }
-    if (rows.production.mute) {
-      if (!previous[0]) shortMute={start:now,avoided:true};
-      if (shortMute && rows.commentaryGuard.mute) shortMute.avoided=false;
-    } else if (shortMute) {
-      const duration=now-shortMute.start;
-      if (duration>0 && duration<=3000) {
-        add('shortMutes');
-        if (shortMute.avoided) add('shortAvoided');
+  // Count predictions even during manual hold. Only offer feedback for an actual
+  // automatic mute we owned from start to finish, including across upload boundaries.
+  function automaticAudio(now) {
+    return State.enabled && !State.manualMuteActive &&
+      now >= State.manualOverrideUntil && now >= State.correctionMuteUntil;
+  }
+  function cancelCutout() {
+    recentCutout = null;
+    if (muteRun) muteRun.eligible = false;
+  }
+  function trackMute(rows, continuous, now) {
+    if (!continuous) { muteRun = recentCutout = null; return; }
+    const video = State.videoRef;
+    if (rows.production.mute && !previous[0]) {
+      recentCutout = null;
+      muteRun = {start:now, avoided:true,
+        eligible:automaticAudio(now) && video && !video.muted && (video.volume > 0 || !!audio?.frame),
+        mutedMs:Object.fromEntries(modes.map(name=>[name,0]))};
+    } else if (muteRun) {
+      if (!automaticAudio(now) || !audio || audio.video !== video || audio.frame) muteRun.eligible = false;
+      for (const [i,name] of modes.entries()) {
+        if (previous[i]) muteRun.mutedMs[name] += now-lastSample;
       }
-      shortMute=null;
     }
+    if (!muteRun) return;
+    if (rows.production.mute) {
+      if (rows.commentaryGuard.mute) muteRun.avoided = false;
+      muteRun.reviewing = now < activeUntil;
+      return;
+    }
+    const durationMs = now-muteRun.start;
+    if (durationMs>0 && durationMs<=3000) {
+      add('shortMutes');
+      if (muteRun.avoided) add('shortAvoided');
+    }
+    // This runs before the player is released and before lastEvaluation is replaced.
+    // A late return can follow a real ad. Label only the last muted sample.
+    if (muteRun.eligible && durationMs>0 && durationMs<=86400000 && now-lastSample<=3000) {
+      recentCutout = {
+        kind:'cutout', expected:'show', endedAt:now, durationMs, mutedMs:muteRun.mutedMs,
+        reviewing:muteRun.reviewing, hold:false, player:Number(video.muted), override:'auto',
+        age:now-lastSample, modes:lastEvaluation.rows,
+        signals:lastEvaluation.signals.map(({source,weight})=>[source,weight])
+      };
+    }
+    muteRun = null;
   }
 
   function shadowSample(text, signals, confidence, fresh, newLine, unavailable, automatic, playerAd, mild, oldFrame={signals,confidence}, production, now=Date.now(), env, seed) {
@@ -1236,7 +1271,7 @@
     rows.confirmedBreak = confirmedBreak(rows.production,text,signals,fresh,newLine,unavailable,now);
     rows.adaptiveSports = sportsSample(now,continuous);
     rows.commentaryGuard = commentaryGuard(rows.production,seed,text,env,fresh,newLine,unavailable,now);
-    countShortMutes(rows,continuous,now);
+    trackMute(rows,continuous,now);
     const predictions = modes.map(name => rows[name].mute);
     if (continuous) {
       const active = Math.max(0, Math.min(now,activeUntil)-Math.max(lastSample,activeFrom));
@@ -1276,21 +1311,28 @@
       modes:valid ? lastEvaluation.rows : {},
       signals:valid ? lastEvaluation.signals.map(({source,weight})=>[source,weight]) : []
     };
-    if (paired()) {
-      pendingFlags.push({channel, snapshot});
-      setTimeout(()=>syncShadow(),250);
-    }
+    if (wasMuted && muteRun) muteRun.eligible = false;
+    recordSnapshot(snapshot);
     // Only future frames see this feedback. Never credit the triggering flag.
     if (wasMuted) confirmed = null;
     if (!valid) return {...snapshot,channel};
     if (!wasMuted) confirmed = {until:at+90000, voteAt:0};
-    add('flags');
-    add(soft ? 'softFlags' : 'corrections');
-    if (State.manualMuteActive) add('manualFlags');
-    modes.forEach((name,i)=>{ if (previous[i] === !wasMuted) add(name+'Correct'); });
     remember(tokens(text),wasMuted ? 'program' : 'ad');
     saveLibrary();
     return {...snapshot,channel};
+  }
+  function recordSnapshot(snapshot) {
+    if (paired()) {
+      pendingFlags.push({channel, snapshot});
+      setTimeout(()=>syncShadow(),250);
+    }
+    if (snapshot.age < 0) return;
+    add('flags');
+    add(snapshot.kind === 'correction' ? 'corrections' : 'softFlags');
+    if (snapshot.hold) add('manualFlags');
+    for (const name of modes) {
+      if (snapshot.modes[name].mute === (snapshot.expected === 'ad')) add(name+'Correct');
+    }
   }
   let sending = false, syncMessage = '';
   const hex = bytes => Array.from(bytes,x=>x.toString(16).padStart(2,'0')).join('');
@@ -1299,7 +1341,9 @@
     if (!el) return;
     const recent=_feedbackLog.slice(-50).filter(f=>f.snapshot).slice(-10).reverse();
     el.textContent = recent.map(({snapshot:f})=>{
-      const header = new Date(f.at).toLocaleTimeString()+' · '+(f.channel || 'Unknown')+' · '+f.kind+' · labeled '+f.expected+
+      const kind = f.kind === 'cutout' ? 'Missed cutout · '+(f.durationMs/1000).toFixed(2)+
+        's mute ended '+new Date(f.endedAt).toLocaleTimeString()+' · last muted sample' : f.kind;
+      const header = new Date(f.at).toLocaleTimeString()+' · '+(f.channel || 'Unknown')+' · '+kind+' · labeled '+f.expected+
         ' · '+f.override+' · player '+(['unmuted','muted'][f.player] || 'unknown');
       if (f.age < 0) return header+'\nNo recent prediction';
       const lines = modes.filter(name=>f.modes[name]).map(name=>{
@@ -1307,7 +1351,8 @@
         return (m.mute === (f.expected==='ad') ? '✓ ' : '× ')+modeLabel(name)+' · '+(m.mute?'mute':'play')+
           ' · '+m.score+'/'+m.threshold+(name==='adaptiveSports'?' rolling updates':'')+' · '+m.reason+(m.lock?' · lock '+m.lock+'s':'')+
           (m.reason==='CONFIRMED_BREAK'?' · '+m.votes+'/2 return lines':'')+
-          (m.bonus?' · fingerprint +'+m.bonus:'');
+          (m.bonus?' · fingerprint +'+m.bonus:'')+
+          (f.mutedMs?' · '+(f.mutedMs[name]/1000).toFixed(2)+'s muted during interval':'');
       });
       const signals = f.signals.map(([key,w])=>key+' '+(w>0?'+':'')+w).join(', ');
       return [header,...lines,signals || 'No weighted cues'].join('\n');
@@ -1393,6 +1438,7 @@
     const next = value.trim().toLowerCase();
     if (next && !/^[a-f0-9]{64}$/.test(next)) return alert('Invalid pairing key.');
     if (next !== pair) {
+      cancelCutout();
       sealed = [];
       pendingFlags = [];
       kvSet(queueKey,[]);
@@ -1567,6 +1613,7 @@
       'box-shadow:0 6px 18px rgba(0,0,0,.3)','cursor:pointer','pointer-events:auto'
     ].join(';');
     btn.addEventListener('click',()=>{
+      cancelCutout();
       State.manualMuteActive = !State.manualMuteActive;
       State.manualOverrideUntil = 0;
       try {
@@ -1683,7 +1730,7 @@
       _passiveFlushTimer = null;
       if (!clearing && _passiveDirty) {
         kvSet(PASSIVE_LOG_KEY, State.passiveLog);
-        kvSet(PASSIVE_META_KEY, { sessionStart: State.passiveSessionStart, version: '5.4.3' });
+        kvSet(PASSIVE_META_KEY, { sessionStart: State.passiveSessionStart, version: '5.4.4' });
         _passiveDirty = false;
       }
     }, 10000);
@@ -1704,7 +1751,7 @@
       .filter(r => r.event === 'boundary')
       .map(r => ({ type: r.type, t: r.t, trigger: r.trigger }));
     const report = {
-      version: '5.4.3',
+      version: '5.4.4',
       format: 'passive_log',
       sessionStart: new Date(State.passiveSessionStart).toISOString(),
       savedAt: new Date().toISOString(),
@@ -1722,7 +1769,7 @@
     const pad = n => String(n).padStart(2, '0');
     const d = new Date(State.passiveSessionStart);
     const n = new Date();
-    const name = `yttp_passive_${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}-${pad(n.getHours())}${pad(n.getMinutes())}_v5.4.3.json`;
+    const name = `yttp_passive_${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}-${pad(n.getHours())}${pad(n.getMinutes())}_v5.4.4.json`;
     downloadText(name, JSON.stringify(report, null, 2));
     log('Passive log auto-saved:', name, `(${State.passiveLog.length} entries)`);
   }
@@ -1976,11 +2023,14 @@
       }
     }
     if (video === State.videoRef) return;
+    cancelCutout();
+    State.videoRef?.removeEventListener('seeking',cancelCutout);
     nativeIntentUntil = 0;
     State.videoRef?.removeEventListener('volumechange', onVolumeChange);
     if (audio?.video !== video) releaseAudio();
     State.videoRef = video;
     if (!video) return;
+    video.addEventListener('seeking',cancelCutout);
     video.addEventListener('volumechange', onVolumeChange);
     if (restorePending) {
       restorePending = false;
@@ -2323,6 +2373,7 @@
 
   function updateFeedbackButtons() {
     if (!NS.flagBtn) return;
+    updateCutoutButton();
     const muted = feedbackMuted();
     const protectedAudio = State.manualMuteActive || !State.enabled ||
       (State.videoRef?.muted && !audio);
@@ -2338,6 +2389,64 @@
     }
     const hint = State.autoMuted ? 'Flag a show mistaken for an ad' : 'Flag a missed ad';
     if (NS.softFlagBtn.title !== hint) NS.softFlagBtn.title = hint;
+  }
+
+  function updateCutoutButton() {
+    const now = Date.now();
+    if (recentCutout && (now < recentCutout.endedAt || now-recentCutout.endedAt > cutoutWindowMs ||
+        !S.shadowMode || State.autoMuted || !automaticAudio(now))) recentCutout = null;
+    if (!NS.cutoutBtn) return;
+    const hidden = !recentCutout;
+    const menu = NS.cutoutMenu;
+    if (NS.cutoutBtn.hidden !== hidden) NS.cutoutBtn.hidden = hidden;
+    const display = hidden ? 'none' : 'flex';
+    if (menu && menu.style.display !== display) menu.style.display = display;
+    if (hidden) return;
+    const seconds = recentCutout.durationMs < 100 ? '<0.1' : (recentCutout.durationMs/1000).toFixed(1);
+    const label = 'Missed cutout · '+seconds+'s';
+    const title = 'Flag the end of the mute that finished '+Math.floor((now-recentCutout.endedAt)/1000)+
+      's ago as show audio. Playback stays unchanged.';
+    if (NS.cutoutBtn.textContent !== label) NS.cutoutBtn.textContent = label;
+    if (NS.cutoutBtn.title !== title) NS.cutoutBtn.title = title;
+    if (menu) {
+      if (menu.firstElementChild.textContent !== label) menu.firstElementChild.textContent = label;
+      if (menu.title !== title) menu.title = title;
+    }
+  }
+
+  function flagMissedCutout() {
+    refreshChannel(true);
+    updateCutoutButton();
+    const video = State.videoRef;
+    const at = Date.now();
+    if (!recentCutout || at-recentCutout.endedAt > cutoutWindowMs || !video?.isConnected ||
+        video.paused || video.seeking || video.readyState < 2 || NS._lastUrl !== location.href) {
+      cancelCutout();
+      updateCutoutButton();
+      confirmFeedback('No recent automatic mute to flag');
+      return;
+    }
+    const snapshot = {...recentCutout, at};
+    recentCutout = null;
+    setReview(true);
+    // No correction, fingerprint training or new detector evidence from the current scene.
+    recordSnapshot(snapshot);
+    const entry = {
+      snapshot:{...snapshot,channel}, timestamp:new Date(at).toISOString(),
+      action:'FALSE_POSITIVE', wasMuted:true, softFlag:true,
+      confidence:snapshot.modes.production.score,
+      signals:snapshot.signals.map(([source,weight])=>({source,weight}))
+    };
+    _feedbackLog.push(entry);
+    if (State.tuningActive) State.tuningFlags.push(entry);
+    if (S.passiveLogging) {
+      passiveEvent('flag',{type:'false_positive',softFlag:true,endedAt:snapshot.endedAt,
+        durationMs:snapshot.durationMs,conf:entry.confidence,muted:true});
+      schedulePassiveFlush();
+    }
+    kvSet(FEEDBACK_KEY, _feedbackLog);
+    showFlagSnapshots();
+    confirmFeedback('Cutout flagged · playback unchanged');
   }
 
   function confirmFeedback(message) {
@@ -2392,6 +2501,8 @@
     NS.softFlagBtn=button(row1,'Flag only',flagTuningOnly);
     NS.reviewBtn=button(row1,'',()=>setReview(Date.now() >= activeUntil));
     NS.reviewBtn.style.cssText+=';font-variant-numeric:tabular-nums;min-width:112px';
+    NS.cutoutBtn=button(row1,'Missed cutout',flagMissedCutout);
+    NS.cutoutBtn.style.background='#784417';
     setInterval(updateReview,1000);
     NS.tuningBtn=button(row2,'Stop recording',stopTuningSession);
     NS.feedbackNote=document.createElement('div');
@@ -2645,7 +2756,7 @@
     const flags = State.tuningFlags;
     const mutedCount = snaps.filter(s => s.autoMuted).length;
     const report = {
-      version: '5.4.3',
+      version: '5.4.4',
       reportType: 'tuning_session',
       sessionId: 'tuning-' + new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19),
       startTime: new Date(State.tuningStartMs).toISOString(),
@@ -2817,7 +2928,8 @@
     const menuBtn=(id,label,shortcut,bg)=>`<button id="${id}" style="${btnS}${bg?';background:'+bg:''};display:flex;justify-content:space-between;align-items:center;width:100%;"><span>${label}</span>${shortcut?'<kbd style="'+kbdS+'">'+shortcut+'</kbd>':''}</button>`;
     tabContent.general += menuBtn('toggleEnabled','Pause automation','Ctrl+M') +
       menuBtn('flagState','Correct detection','Ctrl+Shift+F','#444') +
-      menuBtn('flagOnly','Flag only','Alt+Shift+F','#444');
+      menuBtn('flagOnly','Flag only','Alt+Shift+F','#444') +
+      menuBtn('missedCutout','Missed cutout','','#784417');
     tabContent.actions = `
       <div style="display:grid;gap:8px;">
         ${menuBtn('startTuning','Start diagnostic recording','Ctrl+Shift+T','#238636')}
@@ -2872,7 +2984,7 @@
 
     panel.innerHTML = _html(`
       <div style="display:flex;align-items:center;gap:8px;padding:10px 12px;border-bottom:1px solid #333;">
-        <div style="font-weight:600;font-size:14px;">YTTV Auto-Mute v5.4.3 — Settings</div>
+        <div style="font-weight:600;font-size:14px;">YTTV Auto-Mute v5.4.4 — Settings</div>
         <div style="margin-left:auto;display:flex;gap:8px;">
           <button id="yttp-save" style="${btnS}">Save & Apply</button>
           <button id="yttp-close" style="${btnS};background:#444">Close</button>
@@ -2925,6 +3037,8 @@
     panel.querySelector('#yttp-close').onclick = () => togglePanel();
     panel.querySelector('#toggleEnabled').onclick = toggleAutomation;
     panel.querySelector('#flagOnly').onclick = () => { flagTuningOnly(); togglePanel(); };
+    NS.cutoutMenu = panel.querySelector('#missedCutout');
+    NS.cutoutMenu.onclick = () => { flagMissedCutout(); togglePanel(); };
     panel.querySelector('#flagState').onclick = () => { flagIncorrectState(); togglePanel(); };
     panel.querySelector('#dl').onclick = downloadCaptionsNow;
     panel.querySelector('#clearlog').onclick = () => { window._captions_log = []; kvSet(CAPLOG_KEY, window._captions_log); alert('Caption log cleared.'); };
@@ -2989,6 +3103,7 @@
     NS.panelEl.style.display=NS.panelEl.style.display==='none'?'flex':'none';
   }
   function toggleAutomation() {
+    cancelCutout();
     State.enabled = !State.enabled;
     if (!State.enabled && !State.manualMuteActive) releaseAudio();
     refreshControls();
@@ -3025,7 +3140,7 @@
       State.passiveSessionStart = Date.now();
       State.passiveLog = [];
     }
-    passiveEvent('session_start', { version: '5.4.3', url: location.href });
+    passiveEvent('session_start', { version: '5.4.4', url: location.href });
     schedulePassiveFlush();
   }
   startPassiveSaveTimer();
@@ -3042,9 +3157,9 @@
     if (S.passiveLogging) {
       passiveEvent('session_end');
       kvSet(PASSIVE_LOG_KEY, State.passiveLog);
-      kvSet(PASSIVE_META_KEY, { sessionStart: State.passiveSessionStart, version: '5.4.3' });
+      kvSet(PASSIVE_META_KEY, { sessionStart: State.passiveSessionStart, version: '5.4.4' });
       passiveAutoSave();
     }
   });
-  log('Booted v5.4.3',{signals:SignalCollector.signals.length,phraseCategories:Object.keys(PhraseIndex.lists).length,confidenceThreshold:S.confidenceThreshold,hideCaptions:S.hideCaptions,confidenceMeter:S.showConfidenceMeter,hudSlider:S.showHudSlider});
+  log('Booted v5.4.4',{signals:SignalCollector.signals.length,phraseCategories:Object.keys(PhraseIndex.lists).length,confidenceThreshold:S.confidenceThreshold,hideCaptions:S.hideCaptions,confidenceMeter:S.showConfidenceMeter,hudSlider:S.showHudSlider});
 })();
