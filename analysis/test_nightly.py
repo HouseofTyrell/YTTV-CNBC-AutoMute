@@ -218,3 +218,40 @@ class Nightly(unittest.TestCase):
         self.metrics['legacy520Diff'] = 0
         with self.assertRaises(ValueError):
             nightly.accept(self.packet())
+
+    def test_reports_separate_lan_sources_and_keep_combined_totals(self):
+        first, second = '192.168.0.7', '192.168.0.8'
+        nightly.accept(self.packet(), first)
+        nightly.accept(self.packet(), second)  # A retry cannot reassign an existing batch.
+        iv = os.urandom(12)
+        msg = dict(id='c'*32, stamp=self.stamp, metrics=dict(self.metrics, watched=120000))
+        nightly.accept(iv + AESGCM(self.key).encrypt(iv, json.dumps(msg).encode(), b'yttv-1'), second)
+        nightly.accept(self.flag_packet(self.example_flag()), second)
+        a, b = nightly.source_id(first), nightly.source_id(second)
+        (nightly.ROOT/'sources.json').write_text(json.dumps({a:'Desk',b:'Gaming PC'}))
+        nightly.initialize()
+        now = dt.datetime.now()
+        end = now.replace(hour=2, minute=0, second=0, microsecond=0)
+        if end <= now:
+            end += dt.timedelta(days=1)
+        combined = nightly.report(end)
+        reports = nightly.ROOT/'reports'
+        desk = (reports/f'{end.date()}-{a}.md').read_text()
+        game = (reports/f'{end.date()}-{b}.md').read_text()
+        self.assertIn('Playback 3.0 min', combined)
+        self.assertIn('Playback 1.0 min', desk)
+        self.assertIn('Playback 2.0 min', game)
+        self.assertNotIn('labeled ad', desk)
+        self.assertIn('labeled ad · Gaming PC', game)
+        self.assertEqual(combined.count('labeled ad · Gaming PC'), 1)
+        self.assertNotIn(first, combined)
+        self.assertNotIn(second, combined)
+
+    def test_existing_tables_keep_unassigned_history(self):
+        with sqlite3.connect(nightly.ROOT/'stats.sqlite') as db:
+            db.execute('DROP TABLE batches')
+            db.execute('CREATE TABLE batches(id TEXT PRIMARY KEY, stamp INTEGER, metrics TEXT)')
+            db.execute('INSERT INTO batches VALUES(?,?,?)', ('d'*32,self.stamp,json.dumps(self.metrics)))
+        nightly.initialize()
+        with sqlite3.connect(nightly.ROOT/'stats.sqlite') as db:
+            self.assertEqual(db.execute('SELECT source FROM batches').fetchone()[0], 'unassigned')
