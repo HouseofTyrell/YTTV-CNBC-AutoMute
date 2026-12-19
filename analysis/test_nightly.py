@@ -357,6 +357,58 @@ class Nightly(unittest.TestCase):
         with self.assertRaises(ValueError):
             nightly.accept(self.packet())
 
+    def test_cutout_reasons_by_channel_and_device_do_not_change_scores(self):
+        metrics = dict.fromkeys(nightly.FIELDS + nightly.STATUS_FIELDS + nightly.ACTIVITY_FIELDS +
+                                nightly.HOLD_FIELDS + nightly.FIELDS547, 0)
+        metrics.update(watched=60000, cutoutReady=1, cutoutResumes=1, cutoutOffers=1,
+                       cutoutSkips=[[self.stamp*1000,12356,'playerUnmuted']])
+        first, second = '192.168.1.10', '192.168.1.11'
+        a, b = nightly.source_id(first), nightly.source_id(second)
+        (nightly.ROOT/'sources.json').write_text(json.dumps({a:'Gaming PC',b:'Desk'}))
+        def packet(uid, channel, skips):
+            iv = os.urandom(12)
+            msg = dict(id=uid*32, stamp=self.stamp, channel=channel, metrics=metrics | dict(cutoutSkips=skips))
+            return iv + AESGCM(self.key).encrypt(iv,json.dumps(msg).encode(),b'yttv-1')
+        tnt = packet('a','TNT',metrics['cutoutSkips'])
+        nightly.accept(tnt, first)
+        nightly.accept(tnt, first)
+        nightly.accept(packet('b','ABC',[[self.stamp*1000,14125,'timelineJump']]), second)
+        nightly.initialize()
+        with sqlite3.connect(nightly.ROOT/'stats.sqlite') as db:
+            stored, events = db.execute("SELECT metrics,cutout_skips FROM batches WHERE channel='TNT'").fetchone()
+            self.assertTrue(all(type(v) is int for v in json.loads(stored).values()))
+            self.assertEqual(json.loads(events),metrics['cutoutSkips'])
+        now = dt.datetime.now()
+        end = now.replace(hour=2,minute=0,second=0,microsecond=0)
+        if end <= now:
+            end += dt.timedelta(days=1)
+        report = nightly.report(end)
+        reports = nightly.ROOT/'reports'
+        self.assertEqual(report.count('Gaming PC · TNT | 12.356 | Player released'),1)
+        self.assertIn('Desk · ABC | 14.125 | Playback position jumped',report)
+        self.assertIn('Flags 0',report)
+        self.assertNotIn('Individual flags',report)
+        self.assertIn('Tracking recoveries 2',report)
+        for file in (f'{end.date()}-{a}.md',f'{end.date()}-channel-tnt.md'):
+            data = (reports/file).read_text()
+            self.assertIn('Player released',data)
+            self.assertNotIn('Playback position jumped',data)
+
+    def test_cutout_reasons_are_bounded_and_allowlisted(self):
+        self.metrics.update(dict.fromkeys(nightly.STATUS_FIELDS + nightly.ACTIVITY_FIELDS +
+                                          nightly.HOLD_FIELDS + nightly.FIELDS547, 0))
+        at = self.stamp*1000
+        valid = [at, 2500, 'resetTimeout']
+        for data in [None, [valid]*17, [[at,1,'private text']], [[at,1,'paused','extra']],
+                     [[at,False,'paused']], [[at+1000,1,'paused']], [[at,-1,'paused']],
+                     [[at,0,[]]], [[at-86400001,1,'paused']]]:
+            with patch.dict(self.metrics,cutoutSkips=data), self.assertRaises(ValueError):
+                nightly.accept(self.packet())
+        self.metrics['cutoutSkips'] = [valid]*16
+        with patch.dict(self.metrics,cutoutResumes=-1), self.assertRaises(ValueError):
+            nightly.accept(self.packet())
+        nightly.accept(self.packet())
+
     def test_missed_cutout_is_scored_at_release_and_keeps_click_time(self):
         flag = self.example_flag()
         flag.update(kind='cutout', expected='show', override='auto', hold=False, age=150,

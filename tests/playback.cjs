@@ -1252,3 +1252,151 @@ test('a second cutout replaces the first and credits only the final muted sample
   assert.equal(p.w.api.totals.flags,1);
   assert.equal(p.w.api.totals.shortMutes,2);
 });
+
+function cutoutPlayer(t,options={},initial={}) {
+  const p=player(t,{confidenceThreshold:65,...options},initial,false,{yttv_pair_1:'c'.repeat(64)});
+  const w=p.w;
+  Object.defineProperty(w.crypto,'subtle',{value:require('node:crypto').webcrypto.subtle});
+  w.TextEncoder=TextEncoder;
+  w.GM_xmlhttpRequest=req=>req.onerror();
+  const container=p.video.parentElement;
+  container.dataset.networkName='TNT';
+  p.ui.reviewBtn.click();
+  function advance(line,ms=1000){
+    const video=container.querySelector('video');
+    if(video)video.currentTime+=ms/1000;
+    p.step(line,ms);
+  }
+  advance('ordinary show');
+  function replace(){
+    const next=p.video.cloneNode();
+    next.volume=.4;
+    if(p.video.isConnected)p.video.replaceWith(next);
+    else container.prepend(next);
+    return next;
+  }
+  async function summaries(){
+    await w.api.syncShadow();
+    return Array.from(p.saved.yttv_outbox_1||[]).filter(x=>x.metrics);
+  }
+  return {...p,advance,replace,container,summaries};
+}
+
+test('both TNT durations survive brief same-channel seek events and player replacements across uploads',async t=>{
+  for(const [duration,delay] of [[12356,1901],[14125,2279]])for(const reset of ['seek','swap']){
+    const p=cutoutPlayer(t);
+    p.advance('back after this');
+    let video=p.video;
+    let remaining=duration-delay;
+    for(let i=1;remaining>1000;i++,remaining-=1000){
+      if(i===5){
+        if(reset==='seek')video.dispatchEvent(new p.w.Event('seeking'));
+        else video=p.replace();
+      }
+      p.advance();
+      assert.equal(video.muted,true);
+      if(i===4)await p.w.api.syncShadow();
+    }
+    p.advance('>> federal reserve',remaining);
+    p.advance('and we are back',delay);
+    assert.equal(video.muted,false);
+    assert.equal(p.ui.cutoutBtn.disabled,false);
+    assert.equal(p.w.api.totals.hold15DelayMs,delay);
+    assert.equal(p.w.api.totals.cutoutResumes,1);
+    assert.equal(p.w.api.totals.cutoutOffers,1);
+    p.ui.cutoutBtn.click();p.ui.cutoutBtn.click();
+    assert.equal(p.w.api.totals.flags,1);
+    const f=p.saved.yttp_feedback_log[0].snapshot;
+    assert.equal(f.durationMs,duration);
+    assert.equal(f.mutedMs.production,duration);
+    assert.equal(f.mutedMs.legacy520,duration-delay);
+    assert.equal(f.channel,'TNT');
+    assert.equal(f.modes.production.reason,'HOLD_WAIT');
+    assert.equal((await p.summaries()).flatMap(r=>r.metrics.cutoutSkips).length,0);
+  }
+});
+
+test('a missing player or buffering sample can recover at release without manufacturing playback time',async t=>{
+  for(const mode of ['missing','buffer','seeking']){
+    const p=cutoutPlayer(t);
+    p.advance('back after this');
+    await p.w.api.syncShadow();
+    if(mode==='missing')p.video.remove();
+    if(mode==='buffer')Object.defineProperty(p.video,'readyState',{value:1,configurable:true});
+    if(mode==='seeking')Object.defineProperty(p.video,'seeking',{value:true,configurable:true});
+    p.advance(undefined,500);
+    if(mode==='missing')p.replace();
+    if(mode==='buffer')delete p.video.readyState;
+    if(mode==='seeking')delete p.video.seeking;
+    p.advance('and we are back',600);
+    assert.equal(p.ui.cutoutBtn.disabled,false,mode);
+    p.advance('ordinary show',500);
+    const m=(await p.summaries()).at(-1).metrics;
+    assert.equal(m.cutoutResumes,1);
+    assert.equal(m.productionChanges,0);
+    assert.equal(m.watched,500);
+    assert.equal(m.cutoutOffers,1);
+    assert.equal(m.cutoutReady,1);
+    assert.equal(m.shortMutes,0);
+    p.ui.cutoutBtn.click();
+    assert.equal(p.saved.yttp_feedback_log[0].snapshot.durationMs,1100);
+  }
+});
+
+test('skip diagnostics retain the precise cause without enabling a second report or crossing channels',async t=>{
+  for(const reason of ['manualHold','nativeMuted','zeroVolume','unknownChannel','timelineJump',
+                       'playerUnmuted','alreadyFlagged','corrected','paused','channelChanged',
+                       'resetTimeout','sampleGap','automationOff','watchChanged','unmuteOverride']){
+    const p=cutoutPlayer(t,{startMuted:reason==='manualHold'},
+      {muted:reason==='nativeMuted',volume:reason==='zeroVolume'?0:.4});
+    if(reason==='unmuteOverride')p.s.manualOverrideUntil=200000;
+    p.advance('back after this');
+    if(reason==='unknownChannel')delete p.container.dataset.networkName;
+    if(reason==='channelChanged')p.container.dataset.networkName='ABC';
+    if(reason==='watchChanged')p.w.history.pushState({},'', '/watch/different');
+    if(reason==='playerUnmuted'){
+      p.w.api.noteAudioIntent({type:'keydown',key:'m',isTrusted:true,target:p.video,composedPath:()=>[p.video]});
+      p.video.muted=false;
+      p.video.dispatchEvent(new p.w.Event('volumechange'));
+    }
+    if(reason==='alreadyFlagged')p.ui.softFlagBtn.click();
+    if(reason==='corrected')p.ui.flagBtn.click();
+    if(reason==='automationOff')p.w.dispatchEvent(new p.w.KeyboardEvent('keydown',{ctrlKey:true,key:'m'}));
+    if(reason==='paused'){
+      Object.defineProperty(p.video,'paused',{value:true,configurable:true});
+      p.advance(undefined,150);
+      delete p.video.paused;
+    }
+    if(reason==='timelineJump'){
+      p.video.currentTime+=20;
+      p.video.dispatchEvent(new p.w.Event('seeking'));
+    }
+    if(['manualHold','channelChanged','alreadyFlagged','resetTimeout'].includes(reason))p.replace();
+    if(reason==='resetTimeout'||reason==='sampleGap')p.advance(undefined,2600);
+    p.advance('and we are back');
+    assert.equal(p.ui.cutoutBtn.disabled,true,reason);
+    p.ui.cutoutBtn.click();
+    assert.equal(p.w.api.totals.cutoutOffers,0,reason);
+    assert.equal(p.w.api.totals.flags,Number(['corrected','alreadyFlagged'].includes(reason)),reason);
+    if(reason==='manualHold')assert.equal(p.container.querySelector('video').muted,true);
+    const rows=await p.summaries();
+    const skips=rows.flatMap(r=>Array.from(r.metrics.cutoutSkips,event=>[r.channel,event[2]]));
+    assert.deepEqual(skips,[['TNT',reason]],reason);
+  }
+});
+
+test('repeated skipped predictions split into bounded packets and never become flags',async t=>{
+  const p=cutoutPlayer(t,{startMuted:true});
+  for(let i=0;i<35;i++){
+    p.advance('back after this',300);
+    p.advance('and we are back',500);
+  }
+  const records=await p.summaries();
+  assert.deepEqual(records.map(r=>r.metrics.cutoutSkips.length),[16,16,3]);
+  for(const packet of records){
+    assert.ok((Buffer.byteLength(JSON.stringify(packet))+28)*2<=8192);
+    assert.equal(packet.metrics.flags,0);
+    assert.ok(packet.metrics.cutoutSkips.every(([,ms,reason])=>ms===500 && reason==='manualHold'));
+    assert.ok(!JSON.stringify(packet).includes('back after this'));
+  }
+});

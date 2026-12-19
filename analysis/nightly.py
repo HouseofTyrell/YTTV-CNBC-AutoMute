@@ -55,6 +55,35 @@ MODES543 = MODES542 + ['commentaryGuard']
 FIELDS543 = FIELDS542 + ['shortMutes', 'shortAvoided'] + ['commentaryGuard'+suffix for suffix in
                         ('Muted','Diff','Changes','Correct','ActiveMuted','ActiveDiff')]
 FIELDS546 = FIELDS543 + ['cutoutOffers', 'cutoutReady']
+FIELDS547 = FIELDS546 + ['cutoutResumes', 'cutoutSkips']
+CUTOUT_REASONS = {
+    'manualHold': 'Manual mute was active',
+    'automationOff': 'Automation was paused',
+    'correctionMute': 'An ad correction controlled the mute',
+    'unmuteOverride': 'Temporary unmute was active',
+    'corrected': 'Show already corrected',
+    'alreadyFlagged': 'Show already flagged',
+    'nativeMuted': 'Player was already muted',
+    'zeroVolume': 'Volume was zero',
+    'lowVolume': 'Volume was already at or below the reduced level',
+    'playerUnmuted': 'Player released the mute outside the script',
+    'volumeChanged': 'Player volume changed outside the script',
+    'controlLost': 'Script lost control of the mute',
+    'alreadyOwned': 'Mute started before tracking began',
+    'noOwnedMute': 'Script did not acquire the mute',
+    'stillMuted': 'Player remained muted at release',
+    'paused': 'Playback paused',
+    'channelChanged': 'Channel changed',
+    'unknownChannel': 'Could not confirm the channel',
+    'watchChanged': 'Watch URL changed',
+    'pageClosed': 'Playback page closed or left',
+    'settingsReset': 'Detector settings or history reset',
+    'resetTimeout': 'Player reset exceeded 2.5 seconds or clock changed',
+    'timelineJump': 'Playback position jumped',
+    'sampleGap': 'Gap between playback samples',
+    'noSample': 'Missing or stale prediction',
+    'duration': 'Invalid mute duration',
+}
 LABELS = {'commentaryGuard':'Commentary Guard', 'adaptiveSports':'Adaptive Sports', 'confirmedBreak':'Confirmed Break', 'legacy520':'v5.2.0', 'legacy516':'v5.1.6', 'hold15':'Break Hold 15s', 'hold30':'Break Hold 30s',
           'breakHold':'Break Hold', 'production':'Production'}
 
@@ -245,6 +274,9 @@ def initialize():
                 db.execute(f"ALTER TABLE {table} ADD COLUMN channel TEXT NOT NULL DEFAULT 'Unknown'")
             if 'source' not in {row[1] for row in db.execute(f'PRAGMA table_info({table})')}:
                 db.execute(f"ALTER TABLE {table} ADD COLUMN source TEXT NOT NULL DEFAULT 'unassigned'")
+        # Keep the existing metrics object numeric for earlier analysis tools.
+        if 'cutout_skips' not in {row[1] for row in db.execute('PRAGMA table_info(batches)')}:
+            db.execute("ALTER TABLE batches ADD COLUMN cutout_skips TEXT NOT NULL DEFAULT '[]'")
 
 
 def hold_field(mode, key):
@@ -281,8 +313,22 @@ def accept(data, address=None):
             set(FIELDS + STATUS_FIELDS + ACTIVITY_FIELDS + HOLD_FIELDS + FIELDS541),
             set(FIELDS + STATUS_FIELDS + ACTIVITY_FIELDS + HOLD_FIELDS + FIELDS542),
             set(FIELDS + STATUS_FIELDS + ACTIVITY_FIELDS + HOLD_FIELDS + FIELDS543),
-            set(FIELDS + STATUS_FIELDS + ACTIVITY_FIELDS + HOLD_FIELDS + FIELDS546)):
+            set(FIELDS + STATUS_FIELDS + ACTIVITY_FIELDS + HOLD_FIELDS + FIELDS546),
+            set(FIELDS + STATUS_FIELDS + ACTIVITY_FIELDS + HOLD_FIELDS + FIELDS547)):
         raise ValueError()
+    skips = counts.pop('cutoutSkips', [])
+    if 'cutoutResumes' in counts:
+        if not isinstance(skips, list) or len(skips) > 16:
+            raise ValueError()
+        for entry in skips:
+            if not isinstance(entry, list) or len(entry) != 3:
+                raise ValueError()
+            at, duration, reason = entry
+            if (type(at) is not int or not (stamp-86400)*1000 <= at <= stamp*1000+999 or
+                    type(duration) is not int or not 0 <= duration <= 86400000 or
+                    not isinstance(reason, str) or reason not in CUTOUT_REASONS):
+                raise ValueError()
+        counts['cutoutSkipped'] = len(skips)
     if any(type(v) is not int or not (-1 if k == 'playerMuted' else 0) <= v <= 86400000
            for k, v in counts.items()):
         raise ValueError()
@@ -292,7 +338,7 @@ def accept(data, address=None):
                 counts['corrections'] + counts['softFlags'] != counts['flags']):
             raise ValueError()
     if 'cutoutReady' in counts and (counts['cutoutReady'] not in (0,1) or
-                                    counts['cutoutOffers'] > counts['productionChanges']):
+                                    counts['cutoutOffers'] > counts['productionChanges'] + counts.get('cutoutResumes',0)):
         raise ValueError()
     modes = MODES52 if 'legacy516Muted' in counts else ALL_MODES if 'bridged' in counts else MODES
     if 'legacy520Muted' in counts:
@@ -341,8 +387,8 @@ def accept(data, address=None):
                 max(counts[mode+'Muted'], counts[mode+'Diff']) > counts['watched']):
             raise ValueError()
     with sqlite3.connect(ROOT / 'stats.sqlite') as db:
-        db.execute('INSERT OR IGNORE INTO batches(id,stamp,metrics,source,channel) VALUES(?,?,?,?,?)',
-                   (uid, stamp, json.dumps(counts), source_id(address), channel))
+        db.execute('INSERT OR IGNORE INTO batches(id,stamp,metrics,source,channel,cutout_skips) VALUES(?,?,?,?,?,?)',
+                   (uid, stamp, json.dumps(counts), source_id(address), channel, json.dumps(skips)))
     return uid
 
 
@@ -384,13 +430,15 @@ def report(now=None):
     labels = source_labels()
     batches, snapshots, chronological = {}, {}, []
     channel_batches, channel_flags = {}, {}
+    skips = []
     with sqlite3.connect(ROOT / 'stats.sqlite') as db:
-        for table, field in [('batches','metrics'), ('snapshots','payload')]:
-            for source, channel, row in db.execute(
+        for table, field in [('batches','metrics,cutout_skips'), ('snapshots','payload,NULL')]:
+            for source, channel, row, skipped in db.execute(
                     f'SELECT source,channel,{field} FROM {table} WHERE stamp >= ? AND stamp < ? ORDER BY stamp, rowid',
                     (start.timestamp(), end.timestamp())):
                 item = json.loads(row)
                 if table == 'batches':
+                    skips.extend((source,channel,event) for event in json.loads(skipped))
                     batches.setdefault(source, []).append(item)
                     channel_batches.setdefault(channel, []).append(item)
                     chronological.append(item)
@@ -405,13 +453,16 @@ def report(now=None):
     sources = sorted(batches.keys() | snapshots.keys())
     def label(source):
         return labels.get(source, 'Unassigned' if source == 'unassigned' else 'LAN ' + source[:8])
+    def skip_rows(device=None, network=None):
+        return [(label(src)+' · '+ch, event) for src,ch,event in skips
+                if (device is None or device == src) and (network is None or network == ch)]
     out = [title, '', '## All sources', '',
            'Concurrent streams contribute separately. Status reflects the most recent upload.', '']
     for source in sources:
         name = label(source)
         rows = batches.get(source, [])
         flags = [(name+' · '+ch, snap) for ch,snap in snapshots.get(source, [])]
-        detail = [title, '', f'## {name}', ''] + summarize(rows, flags)
+        detail = [title, '', f'## {name}', ''] + summarize(rows, flags, skip_rows(device=source))
         filename = f'{end.date()}-{source}.md'
         (reports / filename).write_text('\n'.join(detail) + '\n')
         out.append(f"- [{name}]({filename}) · {sum(r['watched'] for r in rows)/60000:.1f} min · "
@@ -421,22 +472,24 @@ def report(now=None):
     for channel in sorted(channel_batches.keys() | channel_flags.keys()):
         rows = channel_batches.get(channel, [])
         flags = [(label(src)+' · '+channel, snap) for src,snap in channel_flags.get(channel, [])]
-        detail = [title, '', f'## {channel} · all devices', ''] + summarize(rows, flags)
+        detail = [title, '', f'## {channel} · all devices', ''] + summarize(rows, flags, skip_rows(network=channel))
         slug = re.sub('[^a-z0-9]+', '-', channel.lower()).strip('-')
         filename = f'{end.date()}-channel-{slug}.md'
         (reports / filename).write_text('\n'.join(detail) + '\n')
         out.append(f"- [{channel}]({filename}) · {sum(r['watched'] for r in rows)/60000:.1f} min · "
                    f"{sum(r['flags'] for r in rows)} scored flags")
     out += ['', '## Combined playback', ''] + summarize(chronological,
-                            [(label(src)+' · '+ch, snap) for src in sources for ch,snap in snapshots.get(src, [])])
+                            [(label(src)+' · '+ch, snap) for src in sources for ch,snap in snapshots.get(src, [])],
+                            skip_rows())
     content = '\n'.join(out) + '\n'
     for name in (f'{end.date()}.md', 'latest.md'):
         (reports / name).write_text(content)
     return content
 
 
-def summarize(batches, snapshots):
-    totals = dict.fromkeys(FIELDS + STATUS_FIELDS + ACTIVITY_FIELDS + HOLD_FIELDS + FIELDS52 + FIELDS546, 0)
+def summarize(batches, snapshots, skips=()):
+    totals = dict.fromkeys(FIELDS + STATUS_FIELDS + ACTIVITY_FIELDS + HOLD_FIELDS + FIELDS52 +
+                           FIELDS546 + ['cutoutResumes','cutoutSkipped'], 0)
     guarded = dict.fromkeys(totals, 0)
     sports = dict.fromkeys(totals, 0)
     confirmed = dict.fromkeys(totals, 0)
@@ -494,6 +547,15 @@ def summarize(batches, snapshots):
         out.extend(['', '## Missed cutout availability', '',
                     f"Eligible automatic mutes on v5.4.6 or later · {totals['cutoutOffers']}",
                     "Each opportunity counts once, even if it spans uploads. Only submitted flags supply labels."])
+    if any('cutoutResumes' in row for row in batches):
+        out.extend(['', f"v5.4.7 · Tracking recoveries {totals['cutoutResumes']} · "
+                    f"Predictions without a cutout opportunity {totals['cutoutSkipped']}"])
+        if skips:
+            out.extend(['', '| End time | Device and channel | Predicted mute (s) | Why the button stayed gray |',
+                        '|---|---|---:|---|'])
+            for origin, (at,duration,reason) in sorted(skips, key=lambda item: item[1][0]):
+                when = dt.datetime.fromtimestamp(at/1000).strftime('%H:%M:%S.%f')[:-3]
+                out.append(f"| {when} | {origin} | {duration/1000:.3f} | {CUTOUT_REASONS[reason]} |")
     if paired['watched'] or paired['flags']:
         out.extend(['', '## Break Hold vs Production', '',
                     f"Same uploads only · {paired['watched']/60000:.1f} min · {paired['activeMs']/60000:.1f} min active",

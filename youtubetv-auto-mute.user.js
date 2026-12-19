@@ -2,7 +2,7 @@
 // @name         YTTV Auto-Mute (v5.1.0)
 // @namespace    http://tampermonkey.net/
 // @description  Mute YouTube TV commercial breaks using captions and player signals. Includes optional start muted and local diagnostics.
-// @version      5.4.6
+// @version      5.4.7
 // @updateURL    https://raw.githubusercontent.com/HouseofTyrell/YTTV-CNBC-AutoMute/main/youtubetv-auto-mute.user.js
 // @downloadURL  https://raw.githubusercontent.com/HouseofTyrell/YTTV-CNBC-AutoMute/main/youtubetv-auto-mute.user.js
 // @match        https://tv.youtube.com/watch/*
@@ -933,22 +933,24 @@
   }
   let channel = 'Unknown', channelOverride = '', nextChannelCheck = 0, blockedChannel = '';
   let unblockAt = 0;
-  let sealed = [];
+  let sealed = [], pendingSkips = [];
   function sealMetrics(probe=false) {
-    if (!paired() || !(pending.watched || pending.flags || probe)) return;
+    if (!paired() || !(pending.watched || pending.flags || pending.cutoutOffers || pending.cutoutResumes || pendingSkips.length || probe)) return;
     const metrics = {...pending,activeTuning:Number(Date.now()<activeUntil),
-      cutoutReady:Number(cutoutAvailable(Date.now())),
+      cutoutReady:Number(cutoutAvailable(Date.now())), cutoutSkips:pendingSkips,
       manualHold:Number(State.manualMuteActive),playerMuted:State.videoRef ? Number(State.videoRef.muted) : -1};
+    pendingSkips = [];
     sealed.push({channel,stamp:Math.floor(Date.now()/1000),metrics});
     if (sealed.length>288) sealed.shift();
     pending = emptyMetrics();
   }
   function setChannel(next) {
     if (next === channel) return;
+    endPrediction(next === 'Unknown' ? 'unknownChannel' : 'channelChanged');
     sealMetrics();
     channel = next;
     guard = null;
-    interruptMuteTracking();
+    shortMute = null;
     sports = null;
     confirmed = null;
     // Never count an interval spanning a channel boundary or score the prior channel's frame.
@@ -963,7 +965,7 @@
     setChannel(channelOverride || (next === blockedChannel ? 'Unknown' : next));
   }
   function emptyMetrics() {
-    const m = {shortMutes:0, shortAvoided:0, cutoutOffers:0, activeMs:0, watched:0, matches:0, flags:0, manualMs:0, corrections:0, softFlags:0, manualFlags:0};
+    const m = {shortMutes:0, shortAvoided:0, cutoutOffers:0, cutoutResumes:0, activeMs:0, watched:0, matches:0, flags:0, manualMs:0, corrections:0, softFlags:0, manualFlags:0};
     for (const name of Object.keys(holdLimits))
       for (const key of ['bridged','delayed','delayMs']) m[holdField(name,key)] = 0;
     for (const name of modes) for (const suffix of ['Muted','Diff','Changes','Correct','ActiveMuted','ActiveDiff']) m[name+suffix]=0;
@@ -983,14 +985,14 @@
   }
   let previousHold = false, previous, candidates, lastSample, matched, lastKeys, lastHit;
   let holds, baseline, confirmed = null, sports = null, guard = null;
-  let shortMute = null, muteRun = null, recentCutout = null;
+  let shortMute = null, predictionRun = null, muteRun = null, recentCutout = null;
   const cutoutWindowMs = 60000;
   function resetHolds() {
-    guard = null;
-    interruptMuteTracking();
+    guard = shortMute = null;
     holds = Object.fromEntries(Object.keys(holdLimits).map(name => [name,{start:null,votes:0,last:null,muted:false}]));
   }
   function resetShadow() {
+    endPrediction('settingsReset');
     sports = null;
     confirmed = null;
     previous = null;
@@ -1189,7 +1191,11 @@
   // Prediction totals include manual holds and overrides. Keep these independent
   // of the actual audio interval that the viewer can report.
   function countShortMutes(rows, continuous, now) {
-    if (!continuous) return interruptMuteTracking();
+    if (!continuous) {
+      shortMute = null;
+      if (!muteRun?.reset) blockCutout('sampleGap');
+      return;
+    }
     if (rows.production.mute) {
       if (!previous[0]) shortMute = {start:now, avoided:true};
       if (shortMute && rows.commentaryGuard.mute) shortMute.avoided = false;
@@ -1206,12 +1212,56 @@
     return State.enabled && !State.manualMuteActive &&
       now >= State.manualOverrideUntil && now >= State.correctionMuteUntil;
   }
-  function cancelCutout() {
+  // One result per predicted interval. Preserve the first disqualifying
+  // condition until the prediction ends, even across uploads and player swaps.
+  const resetGraceMs = 2500;
+  function blockCutout(reason) {
+    if (predictionRun) predictionRun.reason ||= reason;
     muteRun = recentCutout = null;
   }
-  function interruptMuteTracking() {
+  function endPrediction(reason, at=Date.now()) {
+    if (predictionRun) {
+      const why = predictionRun.reason || reason;
+      const duration = Math.min(86400000,Math.max(0,at-predictionRun.start));
+      if (paired()) {
+        // No URLs, captions or identifiers from the player. Bound each packet.
+        pendingSkips.push([at,duration,why]);
+        if (pendingSkips.length >= 16) sealMetrics();
+      }
+    }
+    predictionRun = muteRun = recentCutout = null;
+  }
+  function markPlayerReset(kind) {
     shortMute = null;
-    cancelCutout();
+    if (!muteRun) {
+      if (kind === 'seek' || channel === 'Unknown') recentCutout = null;
+      return;
+    }
+    if (channel === 'Unknown') return blockCutout('unknownChannel');
+    if (Date.now()-muteRun.sample.at > resetGraceMs) return blockCutout('resetTimeout');
+    // Keep the last valid sample. Repeated waiting events cannot extend the deadline.
+    muteRun.reset ||= kind;
+    nextChannelCheck = 0;
+  }
+  function onCutoutSeek() {
+    markPlayerReset('seek');
+  }
+  function checkReset(video, now, wasOurs) {
+    const run = muteRun;
+    const elapsed = now-run.sample.at;
+    if (elapsed < 0 || elapsed > resetGraceMs) return 'resetTimeout';
+    if (channel !== run.channel || channel === 'Unknown') return 'channelChanged';
+    if (NS._lastUrl !== location.href) return 'watchChanged';
+    if (run.video === video) {
+      const advance = (video.currentTime-run.position)*1000;
+      // A brief seek event at the live edge is safe. A jump to different
+      // content is not. A replacement element can have a new media timebase.
+      if (!Number.isFinite(advance) || advance < -500 ||
+          advance > elapsed * Math.max(1, video.playbackRate) + 1500) return 'timelineJump';
+    }
+    if (!wasOurs) return video.muted ? 'nativeMuted' : 'controlLost';
+    if ((audio?.volume ?? video.volume) <= 0) return 'zeroVolume';
+    return null;
   }
   function cutoutAvailable(now) {
     return !!recentCutout && now >= recentCutout.endedAt && now-recentCutout.endedAt <= cutoutWindowMs &&
@@ -1220,45 +1270,83 @@
   function ownsMute(video) {
     return audio?.video === video && !audio.frame;
   }
-  // Only actual automatic transitions can start or finish a report. A prediction
-  // may already be muted on the first sample or when an unmute override expires.
-  function trackCutout(video, sample, wasOurs, wasAudible) {
-    if (!sample || !automaticAudio(sample.at)) return cancelCutout();
-    const now = sample.at, owned = ownsMute(video);
-    if (owned && !wasOurs) {
-      cancelCutout();
-      if (wasAudible && sample.rows.production.mute) {
-        muteRun = {start:now, mutedMs:Object.fromEntries(modes.map(name=>[name,0]))};
+  function audioBlockReason(now) {
+    if (State.manualMuteActive) return 'manualHold';
+    if (!State.enabled) return 'automationOff';
+    if (now < State.correctionMuteUntil) return 'correctionMute';
+    if (now < State.manualOverrideUntil) return 'unmuteOverride';
+    return null;
+  }
+  // Observe ownership after applyMute. Tracking never changes player audio.
+  function trackCutout(video, sample, wasOurs, wasAudible, reason) {
+    if (!sample) {
+      if (reason === 'FLAG_UNMUTE') endPrediction('corrected');
+      else if (reason !== 'WAITING' && reason !== 'FLAG_MUTE') blockCutout('noSample');
+      return;
+    }
+    const now = sample.at, muted = sample.rows.production.mute, owned = ownsMute(video);
+    if (muted && !predictionRun) {
+      predictionRun = {start:now,reason:null};
+      recentCutout = null;
+    }
+    if (!predictionRun) return;
+    const blocked = audioBlockReason(now);
+    if (blocked) blockCutout(blocked);
+    if (muteRun?.reset) {
+      const issue = checkReset(video, now, wasOurs);
+      if (issue) blockCutout(issue);
+      else {
+        muteRun.reset = null;
+        add('cutoutResumes');
       }
     }
-    if (!muteRun) return;
+    // An override can expire before the detector releases. A genuinely new
+    // automatic audio interval may start then, but never after a user label.
+    if (muted && !blocked && !muteRun && owned && !wasOurs && wasAudible &&
+        [null,'unmuteOverride'].includes(predictionRun.reason)) {
+      predictionRun.reason = null;
+      muteRun = {start:now,channel,mutedMs:Object.fromEntries(modes.map(name=>[name,0]))};
+    }
+    if (!muteRun) {
+      if (!muted) return endPrediction('noOwnedMute',now);
+      if (!predictionRun.reason) {
+        blockCutout(wasOurs ? 'alreadyOwned' : !wasAudible && video.volume === 0 ? 'zeroVolume' :
+          video.muted ? 'nativeMuted' : video.volume <= 0.01 ? 'lowVolume' : 'noOwnedMute');
+      }
+      return;
+    }
     const prior = muteRun.sample;
     if (prior) {
-      if (!wasOurs) return cancelCutout();
+      if (!wasOurs) {
+        blockCutout('controlLost');
+        if (!muted) endPrediction('controlLost',now);
+        return;
+      }
       for (const name of modes) {
         if (prior.rows[name].mute) muteRun.mutedMs[name] += now-prior.at;
       }
     }
-    if (owned && sample.rows.production.mute) {
+    if (muted) {
+      if (!owned) return blockCutout('controlLost');
       muteRun.sample = sample;
       muteRun.reviewing = now < activeUntil;
       muteRun.player = Number(video.muted);
+      muteRun.video = video;
+      muteRun.position = video.currentTime;
       return;
     }
-    // A fade starts the instant the script releases the mute. Label only
-    // the last muted sample, even when the entire break was much longer.
     const durationMs = now-muteRun.start;
-    if (prior && wasOurs && !owned && !video.muted && !sample.rows.production.mute &&
-        durationMs>0 && durationMs<=86400000 && now-prior.at<=3000) {
-      recentCutout = {
-        kind:'cutout', expected:'show', endedAt:now, durationMs, mutedMs:muteRun.mutedMs,
-        reviewing:muteRun.reviewing, hold:false, player:muteRun.player, override:'auto',
-        age:now-prior.at, modes:prior.rows,
-        signals:prior.signals.map(({source,weight})=>[source,weight])
-      };
-      add('cutoutOffers');
-    }
-    muteRun = null;
+    if (owned || video.muted) return endPrediction('stillMuted',now);
+    if (durationMs<=0 || durationMs>86400000) return endPrediction('duration',now);
+    if (!prior || now-prior.at>3000) return endPrediction('noSample',now);
+    recentCutout = {
+      kind:'cutout', expected:'show', endedAt:now, durationMs, mutedMs:muteRun.mutedMs,
+      reviewing:muteRun.reviewing, hold:false, player:muteRun.player, override:'auto',
+      age:now-prior.at, modes:prior.rows,
+      signals:prior.signals.map(({source,weight})=>[source,weight])
+    };
+    add('cutoutOffers');
+    predictionRun = muteRun = null;
   }
 
   function shadowSample(text, signals, confidence, fresh, newLine, unavailable, automatic, playerAd, mild, oldFrame={signals,confidence}, production, now=Date.now(), env, seed) {
@@ -1343,7 +1431,10 @@
       modes:valid ? lastEvaluation.rows : {},
       signals:valid ? lastEvaluation.signals.map(({source,weight})=>[source,weight]) : []
     };
-    if (wasMuted) muteRun = null;
+    if (wasMuted && predictionRun) {
+      predictionRun.reason = soft ? 'alreadyFlagged' : 'corrected';
+      muteRun = null;
+    }
     recordSnapshot(snapshot);
     // Only future frames see this feedback. Never credit the triggering flag.
     if (wasMuted) confirmed = null;
@@ -1413,6 +1504,7 @@
     if (probe) refreshChannel(true);
     if (kvGet(pairKey,'') !== pair) {
       pair = '';
+      pendingSkips = [];
       sealed = [];
       pendingFlags = [];
       pending = emptyMetrics();
@@ -1470,7 +1562,8 @@
     const next = value.trim().toLowerCase();
     if (next && !/^[a-f0-9]{64}$/.test(next)) return alert('Invalid pairing key.');
     if (next !== pair) {
-      cancelCutout();
+      predictionRun = muteRun = recentCutout = null;
+      pendingSkips = [];
       sealed = [];
       pendingFlags = [];
       kvSet(queueKey,[]);
@@ -1486,7 +1579,10 @@
   setInterval(() => {
     if (NS.panelEl?.style.display === 'flex') updateSummary();
   }, 2000);
-  window.addEventListener('pagehide', () => syncShadow());
+  window.addEventListener('pagehide', () => {
+    endPrediction('pageClosed');
+    syncShadow();
+  });
 
   /* ---------- HUD ---------- */
   function ensureHUD(){
@@ -1645,7 +1741,7 @@
       'box-shadow:0 6px 18px rgba(0,0,0,.3)','cursor:pointer','pointer-events:auto'
     ].join(';');
     btn.addEventListener('click',()=>{
-      cancelCutout();
+      blockCutout('manualHold');
       State.manualMuteActive = !State.manualMuteActive;
       State.manualOverrideUntil = 0;
       try {
@@ -1762,7 +1858,7 @@
       _passiveFlushTimer = null;
       if (!clearing && _passiveDirty) {
         kvSet(PASSIVE_LOG_KEY, State.passiveLog);
-        kvSet(PASSIVE_META_KEY, { sessionStart: State.passiveSessionStart, version: '5.4.6' });
+        kvSet(PASSIVE_META_KEY, { sessionStart: State.passiveSessionStart, version: '5.4.7' });
         _passiveDirty = false;
       }
     }, 10000);
@@ -1783,7 +1879,7 @@
       .filter(r => r.event === 'boundary')
       .map(r => ({ type: r.type, t: r.t, trigger: r.trigger }));
     const report = {
-      version: '5.4.6',
+      version: '5.4.7',
       format: 'passive_log',
       sessionStart: new Date(State.passiveSessionStart).toISOString(),
       savedAt: new Date().toISOString(),
@@ -1801,7 +1897,7 @@
     const pad = n => String(n).padStart(2, '0');
     const d = new Date(State.passiveSessionStart);
     const n = new Date();
-    const name = `yttp_passive_${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}-${pad(n.getHours())}${pad(n.getMinutes())}_v5.4.6.json`;
+    const name = `yttp_passive_${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}-${pad(n.getHours())}${pad(n.getMinutes())}_v5.4.7.json`;
     downloadText(name, JSON.stringify(report, null, 2));
     log('Passive log auto-saved:', name, `(${State.passiveLog.length} entries)`);
   }
@@ -1902,6 +1998,7 @@
       if (!a.hard && !changedVolume) v.volume = a.volume;
     }
     if (!v.muted && !State.manualMuteActive) {
+      if (muteRun) blockCutout(a.hard ? 'playerUnmuted' : 'volumeChanged');
       State.manualOverrideUntil = Date.now() + S.manualOverrideMs;
     }
   }
@@ -1978,7 +2075,7 @@
     const wasOurs = ownsMute(video);
     const wasAudible = !video.muted && (video.volume > 0 || !!audio?.frame);
     applyMute(video, shouldMute);
-    trackCutout(video, sample, wasOurs, wasAudible);
+    trackCutout(video, sample, wasOurs, wasAudible, info.reason);
     updateFeedbackButtons();
 
     if(changed){
@@ -2058,14 +2155,14 @@
       }
     }
     if (video === State.videoRef) return;
-    interruptMuteTracking();
-    State.videoRef?.removeEventListener('seeking',interruptMuteTracking);
+    markPlayerReset('player');
+    State.videoRef?.removeEventListener('seeking',onCutoutSeek);
     nativeIntentUntil = 0;
     State.videoRef?.removeEventListener('volumechange', onVolumeChange);
     if (audio?.video !== video) releaseAudio();
     State.videoRef = video;
     if (!video) return;
-    video.addEventListener('seeking',interruptMuteTracking);
+    video.addEventListener('seeking',onCutoutSeek);
     video.addEventListener('volumechange', onVolumeChange);
     if (restorePending) {
       restorePending = false;
@@ -2294,10 +2391,18 @@
     if (State.tuningActive && Date.now() >= State.tuningEndMs) endTuningSession();
     const {video,captionWindow}=detectNodes();
     bindPlayer(video, captionWindow);
-    if (!video) { previous = null; if (holds.hold15.last !== null) resetHolds(); updateHUDText('Waiting for player…',0,[],false); return; }
+    if (!video) {
+      markPlayerReset('player');
+      previous = null;
+      if (holds.hold15.last !== null) resetHolds();
+      updateHUDText('Waiting for player…',0,[],false);
+      return;
+    }
     if (State.manualMuteActive) holdManualMute(video);
     else reconcileAudio();
     if (video.paused || video.seeking || video.readyState < 2) {
+      if (video.paused && !(muteRun?.reset === 'player' && video.readyState < 2)) blockCutout('paused');
+      else markPlayerReset(video.seeking ? 'seek' : 'buffer');
       previous = null;
       if (holds.hold15.last !== null) resetHolds();
       State.lastCcSeenMs = State.noCcConsec = 0;
@@ -2374,6 +2479,7 @@
   function watchRouteChanges() {
     function onRouteChange() {
       if (NS._lastUrl === location.href) return;
+      endPrediction('watchChanged');
       const watchKey = url => url.pathname + '?' + (url.searchParams.get('v') || '');
       if (NS._lastUrl && watchKey(new URL(NS._lastUrl)) !== watchKey(new URL(location.href))) {
         unblockAt = Date.now()+5000;
@@ -2469,7 +2575,7 @@
     const at = Date.now();
     if (!recentCutout || at-recentCutout.endedAt > cutoutWindowMs || !video?.isConnected ||
         video.paused || video.seeking || video.readyState < 2 || NS._lastUrl !== location.href) {
-      cancelCutout();
+      recentCutout = null;
       updateCutoutButton();
       confirmFeedback('No recent automatic mute to flag');
       return;
@@ -2804,7 +2910,7 @@
     const flags = State.tuningFlags;
     const mutedCount = snaps.filter(s => s.autoMuted).length;
     const report = {
-      version: '5.4.6',
+      version: '5.4.7',
       reportType: 'tuning_session',
       sessionId: 'tuning-' + new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19),
       startTime: new Date(State.tuningStartMs).toISOString(),
@@ -3032,7 +3138,7 @@
 
     panel.innerHTML = _html(`
       <div style="display:flex;align-items:center;gap:8px;padding:10px 12px;border-bottom:1px solid #333;">
-        <div style="font-weight:600;font-size:14px;">YTTV Auto-Mute v5.4.6 — Settings</div>
+        <div style="font-weight:600;font-size:14px;">YTTV Auto-Mute v5.4.7 — Settings</div>
         <div style="margin-left:auto;display:flex;gap:8px;">
           <button id="yttp-save" style="${btnS}">Save & Apply</button>
           <button id="yttp-close" style="${btnS};background:#444">Close</button>
@@ -3151,7 +3257,7 @@
     NS.panelEl.style.display=NS.panelEl.style.display==='none'?'flex':'none';
   }
   function toggleAutomation() {
-    cancelCutout();
+    blockCutout('automationOff');
     State.enabled = !State.enabled;
     if (!State.enabled && !State.manualMuteActive) releaseAudio();
     refreshControls();
@@ -3188,7 +3294,7 @@
       State.passiveSessionStart = Date.now();
       State.passiveLog = [];
     }
-    passiveEvent('session_start', { version: '5.4.6', url: location.href });
+    passiveEvent('session_start', { version: '5.4.7', url: location.href });
     schedulePassiveFlush();
   }
   startPassiveSaveTimer();
@@ -3205,9 +3311,9 @@
     if (S.passiveLogging) {
       passiveEvent('session_end');
       kvSet(PASSIVE_LOG_KEY, State.passiveLog);
-      kvSet(PASSIVE_META_KEY, { sessionStart: State.passiveSessionStart, version: '5.4.6' });
+      kvSet(PASSIVE_META_KEY, { sessionStart: State.passiveSessionStart, version: '5.4.7' });
       passiveAutoSave();
     }
   });
-  log('Booted v5.4.6',{signals:SignalCollector.signals.length,phraseCategories:Object.keys(PhraseIndex.lists).length,confidenceThreshold:S.confidenceThreshold,hideCaptions:S.hideCaptions,confidenceMeter:S.showConfidenceMeter,hudSlider:S.showHudSlider});
+  log('Booted v5.4.7',{signals:SignalCollector.signals.length,phraseCategories:Object.keys(PhraseIndex.lists).length,confidenceThreshold:S.confidenceThreshold,hideCaptions:S.hideCaptions,confidenceMeter:S.showConfidenceMeter,hudSlider:S.showHudSlider});
 })();
