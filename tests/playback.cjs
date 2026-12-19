@@ -1013,6 +1013,81 @@ test('recording keeps a disabled cutout button even with shadow mode off and the
   assert.equal(p.ui.btnContainer.style.display,'none');
 });
 
+test('a sports reset cannot erase a script mute or an available cutout',t=>{
+  for(const change of ['speed','stall during','stall after','speed after']){
+    const p=sportsReplay(t);
+    p.ui.reviewBtn.click();
+    p.advance('show');
+    if(change==='speed')p.video.playbackRate=1.02;
+    p.advance('back after this');
+    assert.equal(p.video.muted,true);
+    if(change==='stall during')p.step('commercial',1000);
+    else p.advance('commercial');
+    p.advance('and we are back');
+    if(change==='stall after')p.step('ordinary show',1000);
+    if(change==='speed after'){p.video.playbackRate=1.1;p.advance('ordinary show');}
+    assert.equal(p.video.muted,false,change);
+    assert.equal(p.ui.cutoutBtn.disabled,false,change);
+    assert.equal(p.w.api.totals.cutoutOffers,1);
+    assert.equal(p.w.api.totals.flags,0);
+    p.ui.cutoutBtn.click();
+    const snapshot=p.saved.yttp_feedback_log[0].snapshot;
+    assert.equal(snapshot.durationMs,2000);
+    assert.equal(snapshot.mutedMs.production,2000);
+    assert.equal(snapshot.modes.production.mute,true);
+    assert.equal(p.ui.cutoutBtn.disabled,true);
+  }
+});
+
+test('first-sample and post-override mutes record only the audio interval the script controlled',t=>{
+  for(const first of [true,false]){
+    const p=sportsReplay(t);
+    p.ui.reviewBtn.click();
+    if(!first){
+      p.advance('hello');
+      p.s.manualOverrideUntil=p.w.Date.now()+1500;
+    }
+    p.advance('back after this');
+    assert.equal(p.w.api.predictions[0],true);
+    assert.equal(p.video.muted,first);
+    p.advance('commercial');
+    assert.equal(p.video.muted,true);
+    p.advance('and we are back');
+    assert.equal(p.video.muted,false);
+    assert.equal(p.ui.cutoutBtn.disabled,false);
+    p.ui.cutoutBtn.click();
+    const snap=p.saved.yttp_feedback_log[0].snapshot;
+    assert.equal(snap.durationMs,first?2000:1000);
+    assert.equal(snap.mutedMs.production,snap.durationMs);
+    assert.equal(snap.age,1000);
+    assert.equal(p.w.api.totals.cutoutOffers,1);
+    assert.equal(p.w.api.totals.shortMutes,Number(!first));
+  }
+});
+
+test('eligibility uploads once per mute and is independent of feedback',async t=>{
+  const p=player(t,{}, {},false,{yttv_pair_1:'e'.repeat(64)}), w=p.w;
+  Object.defineProperty(w.crypto,'subtle',{value:require('node:crypto').webcrypto.subtle});
+  w.TextEncoder=TextEncoder;
+  w.GM_xmlhttpRequest=req=>req.onerror();
+  p.video.parentElement.dataset.networkName='TNT';
+  p.ui.reviewBtn.click();
+  p.step('hello');p.step('back after this');p.step('and we are back');
+  await w.api.syncShadow();
+  p.step('ordinary commentary');
+  await w.api.syncShadow();
+  p.ui.cutoutBtn.click();
+  await w.api.syncShadow();
+  const queue=p.saved.yttv_outbox_1;
+  // The channel became identifiable during the first second, before the
+  // scheduled refresh. Pre-mute playback stays separate from the TNT flag.
+  const states=Array.from(queue.filter(x=>x.metrics),({channel,metrics:m})=>[channel,m.cutoutOffers,m.cutoutReady,m.flags]);
+  assert.equal(queue.find(x=>x.snapshot)?.channel,'TNT');
+  assert.deepEqual(states,[['Unknown',0,0,0],['TNT',1,1,0],['TNT',0,1,0],['TNT',0,0,1]]);
+  assert.equal(queue.filter(x=>x.snapshot?.kind==='cutout').length,1);
+  assert.equal(p.video.muted,false);
+});
+
 test('Missed cutout scores the last muted frame after commentary returns without changing playback or learning',t=>{
   const p=commentaryReplay(t,{learnCorrections:true});
   const {cutoutBtn}=p.ui;
@@ -1150,6 +1225,7 @@ test('no late flag offered for a manual, native, already corrected or already fl
     p.advance('and we are back');
     assert.equal(p.ui.cutoutBtn.hidden,!['corrected','flagged'].includes(action),action);
     assert.equal(p.ui.cutoutBtn.disabled,true,action);
+    assert.equal(p.w.api.totals.cutoutOffers,0,action);
     assert.equal(p.video.muted,action==='native'||action==='manual',action);
     assert.equal(p.w.api.totals.flags,Number(action==='corrected'||action==='flagged'),action);
   }

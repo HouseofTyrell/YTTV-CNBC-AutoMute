@@ -337,6 +337,26 @@ class Nightly(unittest.TestCase):
             with patch.dict(self.metrics,bad), self.assertRaises(ValueError):
                 nightly.accept(self.packet())
 
+    def test_cutout_availability_can_span_uploads_without_creating_flags(self):
+        self.metrics.update(dict.fromkeys(nightly.STATUS_FIELDS + nightly.ACTIVITY_FIELDS +
+                                          nightly.HOLD_FIELDS + nightly.FIELDS543, 0))
+        older = self.metrics.copy()
+        self.metrics.update(productionChanges=1, cutoutReady=1, cutoutOffers=1)
+        nightly.accept(self.packet())
+        first = self.metrics.copy()
+        self.metrics.update(productionChanges=0, cutoutOffers=0)
+        nightly.accept(self.packet())
+        report = '\n'.join(nightly.summarize([older,first,self.metrics],[]))
+        self.assertIn('Eligible automatic mutes on v5.4.6 or later · 1',report)
+        self.assertIn('Flags 0',report)
+        self.assertNotIn('Missed cutout availability', '\n'.join(nightly.summarize([older],[])))
+        for bad in [dict(cutoutReady=2),dict(cutoutReady=True),dict(cutoutOffers=1),dict(cutoutOffers=-1)]:
+            with patch.dict(self.metrics,bad), self.assertRaises(ValueError):
+                nightly.accept(self.packet())
+        del self.metrics['cutoutOffers']
+        with self.assertRaises(ValueError):
+            nightly.accept(self.packet())
+
     def test_missed_cutout_is_scored_at_release_and_keeps_click_time(self):
         flag = self.example_flag()
         flag.update(kind='cutout', expected='show', override='auto', hold=False, age=150,

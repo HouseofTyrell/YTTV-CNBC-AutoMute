@@ -54,6 +54,7 @@ FIELDS542 = FIELDS541 + ['adaptiveSports'+suffix for suffix in
 MODES543 = MODES542 + ['commentaryGuard']
 FIELDS543 = FIELDS542 + ['shortMutes', 'shortAvoided'] + ['commentaryGuard'+suffix for suffix in
                         ('Muted','Diff','Changes','Correct','ActiveMuted','ActiveDiff')]
+FIELDS546 = FIELDS543 + ['cutoutOffers', 'cutoutReady']
 LABELS = {'commentaryGuard':'Commentary Guard', 'adaptiveSports':'Adaptive Sports', 'confirmedBreak':'Confirmed Break', 'legacy520':'v5.2.0', 'legacy516':'v5.1.6', 'hold15':'Break Hold 15s', 'hold30':'Break Hold 30s',
           'breakHold':'Break Hold', 'production':'Production'}
 
@@ -279,7 +280,8 @@ def accept(data, address=None):
             set(FIELDS + STATUS_FIELDS + ACTIVITY_FIELDS + HOLD_FIELDS + FIELDS53),
             set(FIELDS + STATUS_FIELDS + ACTIVITY_FIELDS + HOLD_FIELDS + FIELDS541),
             set(FIELDS + STATUS_FIELDS + ACTIVITY_FIELDS + HOLD_FIELDS + FIELDS542),
-            set(FIELDS + STATUS_FIELDS + ACTIVITY_FIELDS + HOLD_FIELDS + FIELDS543)):
+            set(FIELDS + STATUS_FIELDS + ACTIVITY_FIELDS + HOLD_FIELDS + FIELDS543),
+            set(FIELDS + STATUS_FIELDS + ACTIVITY_FIELDS + HOLD_FIELDS + FIELDS546)):
         raise ValueError()
     if any(type(v) is not int or not (-1 if k == 'playerMuted' else 0) <= v <= 86400000
            for k, v in counts.items()):
@@ -289,6 +291,9 @@ def accept(data, address=None):
                 counts['manualMs'] > counts['watched'] or counts['manualFlags'] > counts['flags'] or
                 counts['corrections'] + counts['softFlags'] != counts['flags']):
             raise ValueError()
+    if 'cutoutReady' in counts and (counts['cutoutReady'] not in (0,1) or
+                                    counts['cutoutOffers'] > counts['productionChanges']):
+        raise ValueError()
     modes = MODES52 if 'legacy516Muted' in counts else ALL_MODES if 'bridged' in counts else MODES
     if 'legacy520Muted' in counts:
         if 'commentaryGuardMuted' in counts:
@@ -431,7 +436,7 @@ def report(now=None):
 
 
 def summarize(batches, snapshots):
-    totals = dict.fromkeys(FIELDS + STATUS_FIELDS + ACTIVITY_FIELDS + HOLD_FIELDS + FIELDS52 + FIELDS543, 0)
+    totals = dict.fromkeys(FIELDS + STATUS_FIELDS + ACTIVITY_FIELDS + HOLD_FIELDS + FIELDS52 + FIELDS546, 0)
     guarded = dict.fromkeys(totals, 0)
     sports = dict.fromkeys(totals, 0)
     confirmed = dict.fromkeys(totals, 0)
@@ -485,6 +490,10 @@ def summarize(batches, snapshots):
                     '|---|---:|---:|'])
         for m in MODES:
             out.append(f"| {m} | {totals[m+'ActiveMuted']/1000:.1f} | {totals[m+'ActiveDiff']/1000:.1f} |")
+    if any('cutoutReady' in row for row in batches):
+        out.extend(['', '## Missed cutout availability', '',
+                    f"Eligible automatic mutes on v5.4.6 or later · {totals['cutoutOffers']}",
+                    "Each opportunity counts once, even if it spans uploads. Only submitted flags supply labels."])
     if paired['watched'] or paired['flags']:
         out.extend(['', '## Break Hold vs Production', '',
                     f"Same uploads only · {paired['watched']/60000:.1f} min · {paired['activeMs']/60000:.1f} min active",
