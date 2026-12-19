@@ -1,6 +1,7 @@
 """LAN-only collector and daily summary. Requires Python 3.10+ and cryptography."""
 import argparse
 import datetime as dt
+import hmac
 import ipaddress
 import json
 import os
@@ -136,8 +137,30 @@ def flag_lines(s):
     return lines + ['', 'Production cues · ' + (cues or 'none')]
 
 
+def source_id(address):
+    """Group direct LAN uploads without retaining an address or exposing the pairing key."""
+    if address is None:
+        return 'unassigned'
+    salt = (ROOT / 'source.key').read_bytes()
+    return hmac.digest(salt, ipaddress.ip_address(address).packed, 'sha256').hex()[:16]
+
+
+def source_labels():
+    path = ROOT / 'sources.json'
+    if not path.exists():
+        return {}
+    labels = json.loads(path.read_text())
+    return {k: v for k, v in labels.items() if isinstance(v, str) and
+            re.fullmatch(r'[A-Za-z0-9 ._-]{1,48}', v)}
+
+
 def initialize():
     ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
+    salt = ROOT / 'source.key'
+    if not salt.exists():
+        with salt.open('xb') as f:
+            salt.chmod(0o600)
+            f.write(secrets.token_bytes(32))
     key = ROOT / 'pairing.txt'
     if not key.exists():
         with key.open('x') as f:
@@ -146,13 +169,16 @@ def initialize():
         db.execute('CREATE TABLE IF NOT EXISTS snapshots(id TEXT PRIMARY KEY, stamp INTEGER, payload TEXT)')
         db.execute('CREATE INDEX IF NOT EXISTS snapshot_time ON snapshots(stamp)')
         db.execute('CREATE TABLE IF NOT EXISTS batches(id TEXT PRIMARY KEY, stamp INTEGER, metrics TEXT)')
+        for table in ('batches', 'snapshots'):
+            if 'source' not in {row[1] for row in db.execute(f'PRAGMA table_info({table})')}:
+                db.execute(f"ALTER TABLE {table} ADD COLUMN source TEXT NOT NULL DEFAULT 'unassigned'")
 
 
 def hold_field(mode, key):
     return key if mode == 'breakHold' else mode + key[0].upper() + key[1:]
 
 
-def accept(data):
+def accept(data, address=None):
     key = bytes.fromhex((ROOT / 'pairing.txt').read_text().strip())
     raw = AESGCM(key).decrypt(data[:12], data[12:], b'yttv-1')
     batch = json.loads(raw)
@@ -166,8 +192,8 @@ def accept(data):
     if 'snapshot' in batch:
         validate_snapshot(batch['snapshot'], stamp)
         with sqlite3.connect(ROOT / 'stats.sqlite') as db:
-            db.execute('INSERT OR IGNORE INTO snapshots VALUES(?,?,?)',
-                       (uid, stamp, json.dumps(batch['snapshot'])))
+            db.execute('INSERT OR IGNORE INTO snapshots(id,stamp,payload,source) VALUES(?,?,?,?)',
+                       (uid, stamp, json.dumps(batch['snapshot']), source_id(address)))
         return uid
     if not isinstance(counts, dict) or set(counts) not in (set(FIELDS), set(FIELDS + STATUS_FIELDS),
             set(FIELDS + STATUS_FIELDS + ACTIVITY_FIELDS),
@@ -221,7 +247,8 @@ def accept(data):
                 max(counts[mode+'Muted'], counts[mode+'Diff']) > counts['watched']):
             raise ValueError()
     with sqlite3.connect(ROOT / 'stats.sqlite') as db:
-        db.execute('INSERT OR IGNORE INTO batches VALUES(?,?,?)', (uid, stamp, json.dumps(counts)))
+        db.execute('INSERT OR IGNORE INTO batches(id,stamp,metrics,source) VALUES(?,?,?,?)',
+                   (uid, stamp, json.dumps(counts), source_id(address)))
     return uid
 
 
@@ -238,7 +265,7 @@ class Handler(BaseHTTPRequestHandler):
             size = int(self.headers.get('Content-Length', '0'))
             if self.path != '/v1' or not 28 <= size <= 8192:
                 raise ValueError()
-            uid = accept(bytes.fromhex(self.rfile.read(size).decode("ascii")))
+            uid = accept(bytes.fromhex(self.rfile.read(size).decode("ascii")), self.client_address[0])
         except (ValueError, TypeError, InvalidTag, TimeoutError, RecursionError):
             self.send_error(400)
             return
@@ -260,6 +287,45 @@ def report(now=None):
     if end > now:
         end -= dt.timedelta(days=1)
     start = end - dt.timedelta(days=1)
+    labels = source_labels()
+    batches, snapshots, chronological = {}, {}, []
+    with sqlite3.connect(ROOT / 'stats.sqlite') as db:
+        for table, field, groups in [('batches','metrics',batches), ('snapshots','payload',snapshots)]:
+            for source, row in db.execute(
+                    f'SELECT source,{field} FROM {table} WHERE stamp >= ? AND stamp < ? ORDER BY stamp, rowid',
+                    (start.timestamp(), end.timestamp())):
+                item = json.loads(row)
+                groups.setdefault(source, []).append(item)
+                if table == 'batches':
+                    chronological.append(item)
+        db.execute('DELETE FROM snapshots WHERE stamp < ?', (time.time() - 31*86400,))
+        db.execute('DELETE FROM batches WHERE stamp < ?', (time.time() - 31*86400,))
+    reports = ROOT / 'reports'
+    reports.mkdir(exist_ok=True)
+    title = f'# Auto-Mute · {start:%Y-%m-%d %H:%M} to {end:%Y-%m-%d %H:%M} local time'
+    sources = sorted(batches.keys() | snapshots.keys())
+    def label(source):
+        return labels.get(source, 'Unassigned' if source == 'unassigned' else 'LAN ' + source[:8])
+    out = [title, '', '## All sources', '',
+           'Concurrent streams contribute separately. Status reflects the most recent upload.', '']
+    for source in sources:
+        name = label(source)
+        rows = batches.get(source, [])
+        flags = [(name, snap) for snap in snapshots.get(source, [])]
+        detail = [title, '', f'## {name}', ''] + summarize(rows, flags)
+        filename = f'{end.date()}-{source}.md'
+        (reports / filename).write_text('\n'.join(detail) + '\n')
+        out.append(f"- [{name}]({filename}) · {sum(r['watched'] for r in rows)/60000:.1f} min · "
+                   f"{sum(r['flags'] for r in rows)} scored flags")
+    out += [''] + summarize(chronological,
+                            [(label(src), snap) for src in sources for snap in snapshots.get(src, [])])
+    content = '\n'.join(out) + '\n'
+    for name in (f'{end.date()}.md', 'latest.md'):
+        (reports / name).write_text(content)
+    return content
+
+
+def summarize(batches, snapshots):
     totals = dict.fromkeys(FIELDS + STATUS_FIELDS + ACTIVITY_FIELDS + HOLD_FIELDS + FIELDS52 + FIELDS53, 0)
     promoted = dict.fromkeys(totals, 0)
     current = dict.fromkeys(totals, 0)
@@ -268,31 +334,23 @@ def report(now=None):
     activity_covered = 0
     last_active = None
     latest = None
-    with sqlite3.connect(ROOT / 'stats.sqlite') as db:
-        for (row,) in db.execute('SELECT metrics FROM batches WHERE stamp >= ? AND stamp < ? ORDER BY stamp, rowid',
-                                 (start.timestamp(), end.timestamp())):
-            counts = json.loads(row)
-            if 'activeTuning' in counts:
-                activity_covered += counts['watched']
-                last_active = counts['activeTuning']
-            if 'manualHold' in counts:
-                covered += counts['watched']
-                classified += counts['flags']
-                latest = counts
-            for field, value in counts.items():
-                totals[field] += value
-                if 'legacy520Muted' in counts:
-                    promoted[field] += value
-                elif 'legacy516Muted' in counts:
-                    current[field] += value
-                elif 'bridged' in counts:
-                    paired[field] += value
-        snapshots = [json.loads(row[0]) for row in db.execute(
-            'SELECT payload FROM snapshots WHERE stamp >= ? AND stamp < ? ORDER BY stamp, rowid',
-            (start.timestamp(), end.timestamp()))]
-        db.execute('DELETE FROM snapshots WHERE stamp < ?', (time.time() - 31*86400,))
-        db.execute('DELETE FROM batches WHERE stamp < ?', (time.time() - 31*86400,))
-    out = [f'# Auto-Mute · {start:%Y-%m-%d %H:%M} to {end:%Y-%m-%d %H:%M} local time', '']
+    for counts in batches:
+        if 'activeTuning' in counts:
+            activity_covered += counts['watched']
+            last_active = counts['activeTuning']
+        if 'manualHold' in counts:
+            covered += counts['watched']
+            classified += counts['flags']
+            latest = counts
+        for field, value in counts.items():
+            totals[field] += value
+            if 'legacy520Muted' in counts:
+                promoted[field] += value
+            elif 'legacy516Muted' in counts:
+                current[field] += value
+            elif 'bridged' in counts:
+                paired[field] += value
+    out = []
     if not totals['watched']:
         out.append('No playback samples received. Check pairing if you watched during this period.')
     else:
@@ -355,14 +413,11 @@ def report(now=None):
         out.extend(['', '## Individual flags', '',
                     'Labels follow your feedback. Times use the click timestamp. Predictions precede the action.',
                     'Listed cues are from production. The v5.1.6 baseline scores independently. Thresholds, decision history and fingerprint bonuses can differ.'])
-        for snapshot in sorted(snapshots, key=lambda s: s['at']):
-            out.extend(flag_lines(snapshot))
-    reports = ROOT / 'reports'
-    reports.mkdir(exist_ok=True)
-    content = '\n'.join(out) + '\n'
-    for name in (f'{end.date()}.md', 'latest.md'):
-        (reports / name).write_text(content)
-    return content
+        for source, snapshot in sorted(snapshots, key=lambda item: item[1]['at']):
+            lines = flag_lines(snapshot)
+            lines[1] += ' · ' + source
+            out.extend(lines)
+    return out
 
 
 if __name__ == '__main__':
