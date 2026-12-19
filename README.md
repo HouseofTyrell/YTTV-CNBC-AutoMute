@@ -12,7 +12,11 @@ A Tampermonkey/Greasemonkey userscript that automatically mutes advertisements o
 
 **Settings → Tuning → Shadow results and overnight reports** shows the session totals. Local shadow testing is enabled by default. The first three candidates reuse the production signals and score, then track their own lock, votes and decisions. Aggressive lowers the threshold by five points, conservative raises it by five, and adaptive adds 20 points on a repeat fingerprint. Only production controls audio. No settings are promoted automatically.
 
-**Production (v5.4.0)** uses Break Hold 15s, even when shadow testing is off. It starts muting when [v5.2.0](https://github.com/HouseofTyrell/YTTV-CNBC-AutoMute/tree/bac2d1ae3d41666668af0de48a19b4ac76ae5e39) does. When v5.2.0 would release, production waits up to 15 seconds for confirmation. An explicit return, a recognized show correction or a program quorum releases immediately. Two distinct program captions without conflicting ad cues also release the hold. **Unmute show** cancels the wait. Channel changes and playback interruptions reset the hold.
+**Production (v5.4.1)** uses Break Hold 15s, even when shadow testing is off. It starts muting when [v5.2.0](https://github.com/HouseofTyrell/YTTV-CNBC-AutoMute/tree/bac2d1ae3d41666668af0de48a19b4ac76ae5e39) does. When v5.2.0 would release, production waits up to 15 seconds for confirmation. An explicit return, a recognized show correction or a program quorum releases immediately. Two distinct program captions without conflicting ad cues also release the hold. **Unmute show** cancels the wait. Channel changes and playback interruptions reset the hold.
+
+**Confirmed Break** is a shadow only. After a scored ad correction or ad-only flag, it predicts mute for up to 90 seconds, even if production would start playing. Each new ad label restarts the timer after its snapshot is recorded. A show label, clear return phrase, learned show correction or two distinct program captions within eight seconds end the extra hold. The two captions can include named anchors, segments, recognized program phrases or football cues such as “third and 7” and “line of scrimmage.” Speaker changes and conversational tone alone never qualify. Conflicting ad signals clear the pending vote. Playback gaps and channel changes reset the comparison.
+
+Once the extra hold ends, this shadow follows production. It never unmutes ahead of production or changes the player. Check **Recent flags** for remaining time and votes. The overnight v5.4.1 table compares only uploads with all nine modes. Disagreement for Confirmed Break measures extra predicted mute time. Compare it with both ad and show flags to evaluate the trade-off.
 
 **v5.2.0** runs as a shadow using the detector decision before that wait. The 6s and 30s shadows start their timers from the same decision. **v5.1.6** continues scoring independently. All modes see the same player and caption observations.
 
@@ -206,4 +210,4 @@ Developed for CNBC and financial news viewers on YouTube TV. Optimized for finan
 
 ---
 
-**Current script version**: 5.4.0
+**Current script version**: 5.4.1
