@@ -2,7 +2,7 @@
 // @name         YTTV Auto-Mute (v5.1.0)
 // @namespace    http://tampermonkey.net/
 // @description  Mute YouTube TV commercial breaks using captions and player signals. Includes optional start muted and local diagnostics.
-// @version      5.4.4
+// @version      5.4.5
 // @updateURL    https://raw.githubusercontent.com/HouseofTyrell/YTTV-CNBC-AutoMute/main/youtubetv-auto-mute.user.js
 // @downloadURL  https://raw.githubusercontent.com/HouseofTyrell/YTTV-CNBC-AutoMute/main/youtubetv-auto-mute.user.js
 // @match        https://tv.youtube.com/watch/*
@@ -1730,7 +1730,7 @@
       _passiveFlushTimer = null;
       if (!clearing && _passiveDirty) {
         kvSet(PASSIVE_LOG_KEY, State.passiveLog);
-        kvSet(PASSIVE_META_KEY, { sessionStart: State.passiveSessionStart, version: '5.4.4' });
+        kvSet(PASSIVE_META_KEY, { sessionStart: State.passiveSessionStart, version: '5.4.5' });
         _passiveDirty = false;
       }
     }, 10000);
@@ -1751,7 +1751,7 @@
       .filter(r => r.event === 'boundary')
       .map(r => ({ type: r.type, t: r.t, trigger: r.trigger }));
     const report = {
-      version: '5.4.4',
+      version: '5.4.5',
       format: 'passive_log',
       sessionStart: new Date(State.passiveSessionStart).toISOString(),
       savedAt: new Date().toISOString(),
@@ -1769,7 +1769,7 @@
     const pad = n => String(n).padStart(2, '0');
     const d = new Date(State.passiveSessionStart);
     const n = new Date();
-    const name = `yttp_passive_${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}-${pad(n.getHours())}${pad(n.getMinutes())}_v5.4.4.json`;
+    const name = `yttp_passive_${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}-${pad(n.getHours())}${pad(n.getMinutes())}_v5.4.5.json`;
     downloadText(name, JSON.stringify(report, null, 2));
     log('Passive log auto-saved:', name, `(${State.passiveLog.length} entries)`);
   }
@@ -2396,21 +2396,32 @@
     if (recentCutout && (now < recentCutout.endedAt || now-recentCutout.endedAt > cutoutWindowMs ||
         !S.shadowMode || State.autoMuted || !automaticAudio(now))) recentCutout = null;
     if (!NS.cutoutBtn) return;
-    const hidden = !recentCutout;
+    const ready = !!recentCutout;
+    const hidden = !ready && !State.tuningActive && now >= activeUntil;
     const menu = NS.cutoutMenu;
     if (NS.cutoutBtn.hidden !== hidden) NS.cutoutBtn.hidden = hidden;
     const display = hidden ? 'none' : 'flex';
     if (menu && menu.style.display !== display) menu.style.display = display;
-    if (hidden) return;
-    const seconds = recentCutout.durationMs < 100 ? '<0.1' : (recentCutout.durationMs/1000).toFixed(1);
-    const label = 'Missed cutout · '+seconds+'s';
-    const title = 'Flag the end of the mute that finished '+Math.floor((now-recentCutout.endedAt)/1000)+
-      's ago as show audio. Playback stays unchanged.';
-    if (NS.cutoutBtn.textContent !== label) NS.cutoutBtn.textContent = label;
-    if (NS.cutoutBtn.title !== title) NS.cutoutBtn.title = title;
-    if (menu) {
-      if (menu.firstElementChild.textContent !== label) menu.firstElementChild.textContent = label;
-      if (menu.title !== title) menu.title = title;
+    let label = 'Missed cutout';
+    let title = !S.shadowMode ? 'Enable shadow mode in Tuning to flag a missed cutout.' :
+      'Available for 60 seconds after an unreported automatic mute ends.';
+    if (ready) {
+      const seconds = recentCutout.durationMs < 100 ? '<0.1' : (recentCutout.durationMs/1000).toFixed(1);
+      label += ' · '+seconds+'s';
+      title = 'Flag the end of the mute that finished '+Math.floor((now-recentCutout.endedAt)/1000)+
+        's ago as show audio. Playback stays unchanged.';
+    }
+    for (const btn of [NS.cutoutBtn, menu]) {
+      if (!btn) continue;
+      if (!btn.title || btn.disabled !== !ready) {
+        btn.disabled = !ready;
+        btn.style.background = ready ? '#ff982f' : '#4b4d50';
+        btn.style.color = ready ? '#241506' : '#e1e2e4';
+        btn.style.cursor = ready ? 'pointer' : 'not-allowed';
+      }
+      const text = btn === menu ? btn.firstElementChild : btn;
+      if (text.textContent !== label) text.textContent = label;
+      if (btn.title !== title) btn.title = title;
     }
   }
 
@@ -2470,7 +2481,7 @@
 
     // Row 1: main buttons
     const row1=document.createElement('div');
-    row1.style.cssText='display:flex;flex-direction:row;gap:8px';
+    row1.style.cssText='display:flex;flex-wrap:wrap;gap:8px;max-width:calc(100vw - 200px)';
     container.appendChild(row1);
 
     // Row 2: tuning-only buttons (hidden by default)
@@ -2502,7 +2513,7 @@
     NS.reviewBtn=button(row1,'',()=>setReview(Date.now() >= activeUntil));
     NS.reviewBtn.style.cssText+=';font-variant-numeric:tabular-nums;min-width:112px';
     NS.cutoutBtn=button(row1,'Missed cutout',flagMissedCutout);
-    NS.cutoutBtn.style.background='#784417';
+    NS.cutoutBtn.style.minWidth='155px';
     setInterval(updateReview,1000);
     NS.tuningBtn=button(row2,'Stop recording',stopTuningSession);
     NS.feedbackNote=document.createElement('div');
@@ -2756,7 +2767,7 @@
     const flags = State.tuningFlags;
     const mutedCount = snaps.filter(s => s.autoMuted).length;
     const report = {
-      version: '5.4.4',
+      version: '5.4.5',
       reportType: 'tuning_session',
       sessionId: 'tuning-' + new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19),
       startTime: new Date(State.tuningStartMs).toISOString(),
@@ -2929,7 +2940,7 @@
     tabContent.general += menuBtn('toggleEnabled','Pause automation','Ctrl+M') +
       menuBtn('flagState','Correct detection','Ctrl+Shift+F','#444') +
       menuBtn('flagOnly','Flag only','Alt+Shift+F','#444') +
-      menuBtn('missedCutout','Missed cutout','','#784417');
+      menuBtn('missedCutout','Missed cutout','');
     tabContent.actions = `
       <div style="display:grid;gap:8px;">
         ${menuBtn('startTuning','Start diagnostic recording','Ctrl+Shift+T','#238636')}
@@ -2984,7 +2995,7 @@
 
     panel.innerHTML = _html(`
       <div style="display:flex;align-items:center;gap:8px;padding:10px 12px;border-bottom:1px solid #333;">
-        <div style="font-weight:600;font-size:14px;">YTTV Auto-Mute v5.4.4 — Settings</div>
+        <div style="font-weight:600;font-size:14px;">YTTV Auto-Mute v5.4.5 — Settings</div>
         <div style="margin-left:auto;display:flex;gap:8px;">
           <button id="yttp-save" style="${btnS}">Save & Apply</button>
           <button id="yttp-close" style="${btnS};background:#444">Close</button>
@@ -3140,7 +3151,7 @@
       State.passiveSessionStart = Date.now();
       State.passiveLog = [];
     }
-    passiveEvent('session_start', { version: '5.4.4', url: location.href });
+    passiveEvent('session_start', { version: '5.4.5', url: location.href });
     schedulePassiveFlush();
   }
   startPassiveSaveTimer();
@@ -3157,9 +3168,9 @@
     if (S.passiveLogging) {
       passiveEvent('session_end');
       kvSet(PASSIVE_LOG_KEY, State.passiveLog);
-      kvSet(PASSIVE_META_KEY, { sessionStart: State.passiveSessionStart, version: '5.4.4' });
+      kvSet(PASSIVE_META_KEY, { sessionStart: State.passiveSessionStart, version: '5.4.5' });
       passiveAutoSave();
     }
   });
-  log('Booted v5.4.4',{signals:SignalCollector.signals.length,phraseCategories:Object.keys(PhraseIndex.lists).length,confidenceThreshold:S.confidenceThreshold,hideCaptions:S.hideCaptions,confidenceMeter:S.showConfidenceMeter,hudSlider:S.showHudSlider});
+  log('Booted v5.4.5',{signals:SignalCollector.signals.length,phraseCategories:Object.keys(PhraseIndex.lists).length,confidenceThreshold:S.confidenceThreshold,hideCaptions:S.hideCaptions,confidenceMeter:S.showConfidenceMeter,hudSlider:S.showHudSlider});
 })();

@@ -953,22 +953,88 @@ test('Commentary Guard follows production outside commentary and counts complete
   assert.equal(p.w.api.totals.shortMutes,1);
 });
 
+test('Missed cutout stays visible during tuning and both controls reset after 60 seconds',t=>{
+  const p=sportsReplay(t,{showTuningUI:true});
+  p.ui.settingsBtn.click();
+  const {cutoutBtn,reviewBtn,cutoutMenu}=p.ui;
+  assert.equal(cutoutBtn.previousElementSibling,reviewBtn);
+  assert.equal(cutoutBtn.hidden,true);
+  assert.equal(cutoutMenu.style.display,'none');
+  reviewBtn.click();
+  function check(ready) {
+    assert.equal(p.ui.btnContainer.style.display,'flex');
+    assert.equal(cutoutBtn.hidden,false);
+    assert.equal(cutoutMenu.style.display,'flex');
+    for (const btn of [cutoutBtn,cutoutMenu]) {
+      assert.equal(btn.disabled,!ready);
+      assert.equal(btn.style.backgroundColor,ready?'rgb(255, 152, 47)':'rgb(75, 77, 80)');
+      assert.equal(btn.style.cursor,ready?'pointer':'not-allowed');
+      assert.equal(btn.textContent,ready?'Missed cutout · 1.0s':'Missed cutout');
+    }
+  }
+  check(false);
+  cutoutBtn.click();
+  cutoutMenu.click();
+  assert.equal(p.ui.panelEl.style.display,'flex');
+  assert.equal(p.w.api.totals.flags,0);
+  p.advance('hello');p.advance('back after this');
+  check(false);
+  p.advance('and we are back');
+  check(true);
+  const ended=p.w.Date.now();
+  p.w.Date.now=()=>ended+60000;
+  p.w.api.updateReview();
+  check(true);
+  p.w.Date.now=()=>ended+60001;
+  p.w.api.updateReview();
+  check(false);
+  assert.doesNotMatch(cutoutBtn.title,/ago/);
+  cutoutBtn.click();
+  assert.equal(p.w.api.totals.flags,0);
+  assert.equal(p.saved.yttp_feedback_log,undefined);
+  reviewBtn.click();
+  assert.equal(cutoutBtn.hidden,true);
+  assert.equal(cutoutMenu.style.display,'none');
+});
+
+test('recording keeps a disabled cutout button even with shadow mode off and the review timer stopped',t=>{
+  const p=player(t,{shadowMode:false});
+  p.ui.settingsBtn.click();
+  p.d.querySelector('#startTuning').click();
+  p.ui.reviewBtn.click();
+  assert.equal(p.ui.reviewBtn.textContent,'Passive');
+  assert.equal(p.ui.btnContainer.style.display,'flex');
+  assert.equal(p.ui.cutoutBtn.hidden,false);
+  assert.equal(p.ui.cutoutBtn.disabled,true);
+  assert.match(p.ui.cutoutBtn.title,/Enable shadow mode/);
+  p.ui.cutoutBtn.click();
+  assert.equal(p.w.api.totals.flags,0);
+  p.ui.tuningBtn.click();
+  assert.equal(p.ui.btnContainer.style.display,'none');
+});
+
 test('Missed cutout scores the last muted frame after commentary returns without changing playback or learning',t=>{
   const p=commentaryReplay(t,{learnCorrections:true});
   const {cutoutBtn}=p.ui;
-  assert.equal(cutoutBtn.hidden,true);
+  assert.equal(cutoutBtn.hidden,false);
+  assert.equal(cutoutBtn.disabled,true);
   p.gap(7200);
   assert.equal(p.video.muted,true);
-  assert.equal(cutoutBtn.hidden,true);
+  assert.equal(cutoutBtn.hidden,false);
+  assert.equal(cutoutBtn.disabled,true);
   p.advance('and we are back',100);
   assert.equal(cutoutBtn.hidden,false);
+  assert.equal(cutoutBtn.disabled,false);
   assert.match(cutoutBtn.textContent,/Missed cutout · 1.5s/);
   const ended=p.w.Date.now();
   for(let i=0;i<12;i++) p.advance('private current commentary text with enough words to fingerprint '+i);
   const before=[p.video.muted,p.video.volume,p.s.adLockUntil,p.s.manualOverrideUntil,p.s.correctionMuteUntil,
     ...p.w.api.predictions,...p.w.api.library.keys()];
   cutoutBtn.click();
-  assert.equal(cutoutBtn.hidden,true);
+  assert.equal(cutoutBtn.hidden,false);
+  assert.equal(cutoutBtn.disabled,true);
+  assert.equal(cutoutBtn.textContent,'Missed cutout');
+  assert.equal(cutoutBtn.style.backgroundColor,'rgb(75, 77, 80)');
   const entry=p.saved.yttp_feedback_log[0], snap=entry.snapshot;
   assert.equal(entry.action,'FALSE_POSITIVE');
   assert.equal(entry.softFlag,true);
@@ -1028,8 +1094,12 @@ test('a longer mute can be flagged from General after an upload, keeping origina
   p.ui.settingsBtn.click();
   const menu=p.d.querySelector('#missedCutout');
   assert.equal(menu.style.display,'flex');
+  assert.equal(menu.disabled,false);
+  assert.equal(menu.style.backgroundColor,'rgb(255, 152, 47)');
   menu.click();
-  assert.equal(menu.style.display,'none');
+  assert.equal(menu.style.display,'flex');
+  assert.equal(menu.disabled,true);
+  assert.equal(menu.style.backgroundColor,'rgb(75, 77, 80)');
   assert.equal(p.w.api.totals.shortMutes,0);
   assert.equal(p.w.api.totals.flags,1);
   await w.api.syncShadow();
@@ -1078,7 +1148,8 @@ test('no late flag offered for a manual, native, already corrected or already fl
     if(action==='corrected')p.ui.flagBtn.click();
     if(action==='flagged')p.ui.softFlagBtn.click();
     p.advance('and we are back');
-    assert.equal(p.ui.cutoutBtn.hidden,true,action);
+    assert.equal(p.ui.cutoutBtn.hidden,!['corrected','flagged'].includes(action),action);
+    assert.equal(p.ui.cutoutBtn.disabled,true,action);
     assert.equal(p.video.muted,action==='native'||action==='manual',action);
     assert.equal(p.w.api.totals.flags,Number(action==='corrected'||action==='flagged'),action);
   }
