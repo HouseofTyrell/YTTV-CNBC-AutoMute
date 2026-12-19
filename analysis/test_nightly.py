@@ -281,3 +281,28 @@ class Nightly(unittest.TestCase):
         self.assertNotIn('labeled ad',read('cnbc'))
         self.assertIn('labeled ad',read('espn'))
         self.assertIn(' · ESPN',read('espn'))
+
+    def test_confirmed_break_compares_only_matching_uploads(self):
+        nightly.accept(self.packet())
+        self.metrics.update(dict.fromkeys(nightly.STATUS_FIELDS + nightly.ACTIVITY_FIELDS +
+                                          nightly.HOLD_FIELDS + nightly.FIELDS541, 0))
+        self.metrics.update(confirmedBreakMuted=12000, confirmedBreakDiff=12000,
+                            flags=1, corrections=1, confirmedBreakCorrect=1)
+        iv = os.urandom(12)
+        msg = dict(id='c'*32,stamp=self.stamp,metrics=self.metrics,channel='ESPN')
+        nightly.accept(iv+AESGCM(self.key).encrypt(iv,json.dumps(msg).encode(),b'yttv-1'))
+        flag = self.example_flag()
+        for mode in nightly.MODES541:
+            flag['modes'].setdefault(mode, dict(flag['modes']['production']))
+        flag['modes']['confirmedBreak'].update(mute=True, reason='CONFIRMED_BREAK', lock=52, votes=1)
+        nightly.accept(self.flag_packet(flag))
+        now = dt.datetime.now()
+        end = now.replace(hour=2, minute=0, second=0, microsecond=0)
+        report = nightly.report(end if end>now else end+dt.timedelta(days=1))
+        self.assertIn('## v5.4.1 comparison',report)
+        self.assertIn('Same uploads only · 1.0 min',report)
+        self.assertIn('| Confirmed Break | 12.0 | 12.0 | 0.0 | 0 | 1/1 |',report)
+        self.assertIn('1/2 return lines',report)
+        self.metrics['confirmedBreakDiff'] = 0
+        with self.assertRaises(ValueError):
+            nightly.accept(self.packet())
