@@ -661,3 +661,60 @@ test('explicit return bypasses an in-progress production hold',t=>{
   assert.equal(p.video.muted,false);
   assert.equal(p.w.api.totals.hold15DelayMs,1000);
 });
+
+test('channel detection splits queued playback and flags across watches, including offline retry',async t=>{
+  const p=player(t,{}, {},false,{yttv_pair_1:'a'.repeat(64)}), w=p.w;
+  Object.defineProperty(w.crypto,'subtle',{value:require('node:crypto').webcrypto.subtle});
+  w.TextEncoder=TextEncoder;
+  w.GM_xmlhttpRequest=req=>req.onerror();
+  const container=p.video.parentElement;
+  container.dataset.networkName='CNBC HD';
+  p.step('private caption',1100);p.step(undefined,1000);
+  p.ui.softFlagBtn.click();
+  w.history.pushState({},'', '/watch/game');
+  p.step('ESPN',150);
+  p.ui.settingsBtn.click();
+  const stats=p.d.querySelector('#shadowStats');
+  p.d.querySelector('#shadowTitle').click();
+  assert.match(stats.textContent,/Channel · Unknown/);
+  container.dataset.networkName='Fox Sports 1';
+  p.step('private football text',1100);p.step(undefined,1000);
+  p.ui.softFlagBtn.click();
+  await w.api.syncShadow();
+  const queue=p.saved.yttv_outbox_1;
+  assert.deepEqual(Array.from(queue.filter(x=>x.snapshot),x=>x.channel),['CNBC','FS1']);
+  for(const name of ['CNBC','FS1']){
+    const rows=queue.filter(x=>x.metrics && x.channel===name);
+    assert.equal(rows.length,1);
+    assert.equal(rows[0].metrics.flags,1);
+    assert.equal(rows[0].metrics.watched,1000);
+  }
+  assert.ok(!JSON.stringify(queue).includes('private'));
+  container.dataset.networkName='NBC';
+  await w.api.syncShadow(true);
+  assert.equal(p.saved.yttv_outbox_1[0].channel,'CNBC');
+});
+
+test('channel reporting ignores captions and unrelated logos, handles conflicts and clears overrides',t=>{
+  const p=player(t);
+  p.step('CNBC');
+  p.ui.settingsBtn.click();
+  const picker=p.d.querySelector('#reportChannel');
+  const read=()=>{
+    p.d.querySelector('#shadowTitle').click();
+    return p.d.querySelector('#shadowStats').textContent.split('\n')[0];
+  };
+  p.d.body.insertAdjacentHTML('beforeend','<img alt="CNBC" class="network-logo">');
+  assert.match(read(),/Unknown/);
+  Object.defineProperty(p.w.navigator,'mediaSession',{value:{metadata:{artist:'CBS (KCNC)',title:'Private game'}}});
+  assert.match(read(),/CBS/);
+  p.d.title='Private title - ESPN - YouTube TV';
+  assert.match(read(),/Unknown/);
+  picker.value='NBC';picker.dispatchEvent(new p.w.Event('change'));
+  assert.match(read(),/NBC.*manual/);
+  p.w.history.pushState({},'', '/watch/second');
+  p.step('hello');
+  assert.match(read(),/Unknown.*auto/);
+  p.video.parentElement.insertAdjacentHTML('beforeend','<img class="network-logo" alt="CNBC logo">');
+  assert.match(read(),/CNBC/);
+});
