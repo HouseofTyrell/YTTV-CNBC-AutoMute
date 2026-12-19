@@ -154,6 +154,9 @@ def source_labels():
             re.fullmatch(r'[A-Za-z0-9 ._-]{1,48}', v)}
 
 
+CHANNELS = frozenset('Unknown|ABC|ABC News Live|ACC Network|AMC|Animal Planet|BBC America|BBC News|BET|Big Ten Network|Bloomberg TV|Bravo|CBS|CBS News|CBS Sports Network|CNBC|CNBC World|CNN|CNN International|Cartoon Network|Cheddar News|Comedy Central|Court TV|Discovery|Disney Channel|Disney Junior|Disney XD|E!|ESPN|ESPN2|ESPNews|ESPNU|ESPN Deportes|ESPN 4K|FOX|FOX 4K|FS1|FS2|FX|FXM|FXX|Food Network|Fox Business|Fox News|Fox Weather|Freeform|Golf Channel|HGTV|HLN|Hallmark Channel|ID|ION|MLB Network|MSNBC|MS NOW|MTV|MotorTrend|NBA TV|NBC|NBC 4K|NBC News NOW|NBC Sports|NFL Network|NFL RedZone|NHL Network|Nat Geo Wild|National Geographic|NewsNation|Nick Jr|Nickelodeon|OWN|Oxygen|PBS|PBS Kids|Paramount Network|SEC Network|SNY|SYFY|Smithsonian Channel|TBS|TCM|TLC|TNT|TV Land|Telemundo|Tennis Channel|The CW|The Weather Channel|Travel Channel|USA Network|Univision|VH1|We TV|truTV|beIN Sports|NFL Sunday Ticket'.split('|'))
+
+
 def initialize():
     ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
     salt = ROOT / 'source.key'
@@ -170,6 +173,8 @@ def initialize():
         db.execute('CREATE INDEX IF NOT EXISTS snapshot_time ON snapshots(stamp)')
         db.execute('CREATE TABLE IF NOT EXISTS batches(id TEXT PRIMARY KEY, stamp INTEGER, metrics TEXT)')
         for table in ('batches', 'snapshots'):
+            if 'channel' not in {row[1] for row in db.execute(f'PRAGMA table_info({table})')}:
+                db.execute(f"ALTER TABLE {table} ADD COLUMN channel TEXT NOT NULL DEFAULT 'Unknown'")
             if 'source' not in {row[1] for row in db.execute(f'PRAGMA table_info({table})')}:
                 db.execute(f"ALTER TABLE {table} ADD COLUMN source TEXT NOT NULL DEFAULT 'unassigned'")
 
@@ -182,7 +187,12 @@ def accept(data, address=None):
     key = bytes.fromhex((ROOT / 'pairing.txt').read_text().strip())
     raw = AESGCM(key).decrypt(data[:12], data[12:], b'yttv-1')
     batch = json.loads(raw)
-    if not isinstance(batch, dict) or set(batch) not in ({'id','stamp','metrics'}, {'id','stamp','snapshot'}):
+    if not isinstance(batch, dict):
+        raise ValueError()
+    channel = batch.pop('channel', 'Unknown')
+    if not isinstance(channel, str) or channel not in CHANNELS:
+        raise ValueError()
+    if set(batch) not in ({'id','stamp','metrics'}, {'id','stamp','snapshot'}):
         raise ValueError()
     uid, stamp, counts = batch['id'], batch['stamp'], batch.get('metrics')
     if not isinstance(uid, str) or not re.fullmatch('[a-f0-9]{32}', uid):
@@ -192,8 +202,8 @@ def accept(data, address=None):
     if 'snapshot' in batch:
         validate_snapshot(batch['snapshot'], stamp)
         with sqlite3.connect(ROOT / 'stats.sqlite') as db:
-            db.execute('INSERT OR IGNORE INTO snapshots(id,stamp,payload,source) VALUES(?,?,?,?)',
-                       (uid, stamp, json.dumps(batch['snapshot']), source_id(address)))
+            db.execute('INSERT OR IGNORE INTO snapshots(id,stamp,payload,source,channel) VALUES(?,?,?,?,?)',
+                       (uid, stamp, json.dumps(batch['snapshot']), source_id(address), channel))
         return uid
     if not isinstance(counts, dict) or set(counts) not in (set(FIELDS), set(FIELDS + STATUS_FIELDS),
             set(FIELDS + STATUS_FIELDS + ACTIVITY_FIELDS),
@@ -247,8 +257,8 @@ def accept(data, address=None):
                 max(counts[mode+'Muted'], counts[mode+'Diff']) > counts['watched']):
             raise ValueError()
     with sqlite3.connect(ROOT / 'stats.sqlite') as db:
-        db.execute('INSERT OR IGNORE INTO batches(id,stamp,metrics,source) VALUES(?,?,?,?)',
-                   (uid, stamp, json.dumps(counts), source_id(address)))
+        db.execute('INSERT OR IGNORE INTO batches(id,stamp,metrics,source,channel) VALUES(?,?,?,?,?)',
+                   (uid, stamp, json.dumps(counts), source_id(address), channel))
     return uid
 
 
@@ -289,15 +299,20 @@ def report(now=None):
     start = end - dt.timedelta(days=1)
     labels = source_labels()
     batches, snapshots, chronological = {}, {}, []
+    channel_batches, channel_flags = {}, {}
     with sqlite3.connect(ROOT / 'stats.sqlite') as db:
-        for table, field, groups in [('batches','metrics',batches), ('snapshots','payload',snapshots)]:
-            for source, row in db.execute(
-                    f'SELECT source,{field} FROM {table} WHERE stamp >= ? AND stamp < ? ORDER BY stamp, rowid',
+        for table, field in [('batches','metrics'), ('snapshots','payload')]:
+            for source, channel, row in db.execute(
+                    f'SELECT source,channel,{field} FROM {table} WHERE stamp >= ? AND stamp < ? ORDER BY stamp, rowid',
                     (start.timestamp(), end.timestamp())):
                 item = json.loads(row)
-                groups.setdefault(source, []).append(item)
                 if table == 'batches':
+                    batches.setdefault(source, []).append(item)
+                    channel_batches.setdefault(channel, []).append(item)
                     chronological.append(item)
+                else:
+                    snapshots.setdefault(source, []).append((channel,item))
+                    channel_flags.setdefault(channel, []).append((source,item))
         db.execute('DELETE FROM snapshots WHERE stamp < ?', (time.time() - 31*86400,))
         db.execute('DELETE FROM batches WHERE stamp < ?', (time.time() - 31*86400,))
     reports = ROOT / 'reports'
@@ -311,14 +326,25 @@ def report(now=None):
     for source in sources:
         name = label(source)
         rows = batches.get(source, [])
-        flags = [(name, snap) for snap in snapshots.get(source, [])]
+        flags = [(name+' · '+ch, snap) for ch,snap in snapshots.get(source, [])]
         detail = [title, '', f'## {name}', ''] + summarize(rows, flags)
         filename = f'{end.date()}-{source}.md'
         (reports / filename).write_text('\n'.join(detail) + '\n')
         out.append(f"- [{name}]({filename}) · {sum(r['watched'] for r in rows)/60000:.1f} min · "
                    f"{sum(r['flags'] for r in rows)} scored flags")
-    out += [''] + summarize(chronological,
-                            [(label(src), snap) for src in sources for snap in snapshots.get(src, [])])
+    out += ['', '## Channels across all devices', '',
+            'Unknown includes older clients and periods without a recognized channel.', '']
+    for channel in sorted(channel_batches.keys() | channel_flags.keys()):
+        rows = channel_batches.get(channel, [])
+        flags = [(label(src)+' · '+channel, snap) for src,snap in channel_flags.get(channel, [])]
+        detail = [title, '', f'## {channel} · all devices', ''] + summarize(rows, flags)
+        slug = re.sub('[^a-z0-9]+', '-', channel.lower()).strip('-')
+        filename = f'{end.date()}-channel-{slug}.md'
+        (reports / filename).write_text('\n'.join(detail) + '\n')
+        out.append(f"- [{channel}]({filename}) · {sum(r['watched'] for r in rows)/60000:.1f} min · "
+                   f"{sum(r['flags'] for r in rows)} scored flags")
+    out += ['', '## Combined playback', ''] + summarize(chronological,
+                            [(label(src)+' · '+ch, snap) for src in sources for ch,snap in snapshots.get(src, [])])
     content = '\n'.join(out) + '\n'
     for name in (f'{end.date()}.md', 'latest.md'):
         (reports / name).write_text(content)
