@@ -2,7 +2,7 @@
 // @name         YTTV Auto-Mute (v5.1.0)
 // @namespace    http://tampermonkey.net/
 // @description  Mute YouTube TV commercial breaks using captions and player signals. Includes optional start muted and local diagnostics.
-// @version      5.4.2
+// @version      5.4.3
 // @updateURL    https://raw.githubusercontent.com/HouseofTyrell/YTTV-CNBC-AutoMute/main/youtubetv-auto-mute.user.js
 // @downloadURL  https://raw.githubusercontent.com/HouseofTyrell/YTTV-CNBC-AutoMute/main/youtubetv-auto-mute.user.js
 // @match        https://tv.youtube.com/watch/*
@@ -629,7 +629,7 @@
   });
 
   SignalCollector.register('captionLoss', (text, env) => {
-    if (env.captionsExist || env.unavailable || Date.now() < State.bootGraceUntil) return null;
+    if (env.skipLoss || env.captionsExist || env.unavailable || Date.now() < State.bootGraceUntil) return null;
     if (env.noCcMs < S.muteOnNoCCDelayMs || State.noCcConsec < S.noCcHitsToMute) return null;
     const w = Math.min(WEIGHT.CAPTION_LOSS_MAX, Math.round(env.noCcMs / 400));
     return { weight: w, label: 'Caption loss', match: `noCcMs=${env.noCcMs}` };
@@ -820,8 +820,9 @@
 
   // Each candidate keeps separate decision history. Only production calls setMuted.
   const holdLimits = {breakHold:6000, hold15:15000, hold30:30000};
-  const modes = ['production','aggressive','conservative','adaptive','breakHold','legacy516','legacy520','hold30','confirmedBreak','adaptiveSports'];
-  const modeLabel = name => name === 'adaptiveSports' ? 'Adaptive Sports' :
+  const modes = ['production','aggressive','conservative','adaptive','breakHold','legacy516','legacy520','hold30','confirmedBreak','adaptiveSports','commentaryGuard'];
+  const modeLabel = name => name === 'commentaryGuard' ? 'Commentary Guard' :
+    name === 'adaptiveSports' ? 'Adaptive Sports' :
     name === 'confirmedBreak' ? 'Confirmed Break' :
     name === 'legacy520' ? 'v5.2.0' :
     name === 'legacy516' ? 'v5.1.6' :
@@ -944,6 +945,7 @@
     if (next === channel) return;
     sealMetrics();
     channel = next;
+    guard = shortMute = null;
     sports = null;
     confirmed = null;
     // Never count an interval spanning a channel boundary or score the prior channel's frame.
@@ -958,7 +960,7 @@
     setChannel(channelOverride || (next === blockedChannel ? 'Unknown' : next));
   }
   function emptyMetrics() {
-    const m = {activeMs:0, watched:0, matches:0, flags:0, manualMs:0, corrections:0, softFlags:0, manualFlags:0};
+    const m = {shortMutes:0, shortAvoided:0, activeMs:0, watched:0, matches:0, flags:0, manualMs:0, corrections:0, softFlags:0, manualFlags:0};
     for (const name of Object.keys(holdLimits))
       for (const key of ['bridged','delayed','delayMs']) m[holdField(name,key)] = 0;
     for (const name of modes) for (const suffix of ['Muted','Diff','Changes','Correct','ActiveMuted','ActiveDiff']) m[name+suffix]=0;
@@ -977,8 +979,9 @@
       bonus, lock:Math.max(0, Math.ceil(((decision.reason === 'CC_EXTENSION' ? state.graceUntil : state.adLockUntil)-Math.max(now,Date.now()))/1000)), votes:state.programVotes};
   }
   let previousHold = false, previous, candidates, lastSample, matched, lastKeys, lastHit;
-  let holds, baseline, confirmed = null, sports = null;
+  let holds, baseline, confirmed = null, sports = null, guard = null, shortMute = null;
   function resetHolds() {
+    guard = shortMute = null;
     holds = Object.fromEntries(Object.keys(holdLimits).map(name => [name,{start:null,votes:0,last:null,muted:false}]));
   }
   function resetShadow() {
@@ -1021,13 +1024,13 @@
   }
   // All three holds start from the same unmodified v5.2 decision.
   // Track continuity here so production also works with shadow collection disabled.
-  function breakHold(name, base, signals, newLine, now) {
-    const h = holds[name], limit = holdLimits[name];
+  function breakHold(name, base, signals, newLine, now, h=holds[name]) {
+    const limit = holdLimits[name];
     const continuous = h.last !== null && now >= h.last && now-h.last <= Math.max(2500,S.intervalMs*2);
     const wasMuted = h.muted;
     h.last = now;
     h.muted = base.mute;
-    const count = (key,n) => { if (S.shadowMode) add(holdField(name,key),n); };
+    const count = (key,n) => { if (S.shadowMode && h===holds[name]) add(holdField(name,key),n); };
     if (!continuous) { h.start = null; h.votes = 0; return base; }
     const elapsed = h.start === null ? 0 : now - h.start;
     if (base.mute) {
@@ -1125,6 +1128,7 @@
     if (!continuous || !sports || sports.video!==video || elapsed<0 || elapsed>2500 ||
         !Number.isFinite(position) || video.playbackRate!==1 ||
         (elapsed>=1000 && (advance<100 || Math.abs(advance-elapsed)>=800))) {
+      guard = shortMute = null;
       sports={video, at:now, position, history:[], lastRoll:0, ready:false, until:0, text:''};
       sports.row=sportsStep(sports,now,0);
     } else if (elapsed>=1000) {
@@ -1142,7 +1146,55 @@
     return sports.row;
   }
 
-  function shadowSample(text, signals, confidence, fresh, newLine, unavailable, automatic, playerAd, mild, oldFrame={signals,confidence}, production, now=Date.now()) {
+  // Follow production until caption loss could start a new mute during live commentary.
+  // Save only the pre-decision counters, never the ad lock triggered by that gap.
+  function gapSeed(env, signals, now) {
+    if (!S.shadowMode || guard || env.noCcMs >= 10000 || env.domAdShowing ||
+        !sports?.ready || State.baseMuted || State.autoMuted || now < State.adLockUntil ||
+        !signals.some(s=>s.source==='captionLoss')) return null;
+    const {lastStrongProgramMs,lastProgramGoodMs,programVotes,programQuorumCount} = State;
+    return {lastStrongProgramMs,lastProgramGoodMs,programVotes,programQuorumCount,
+      adLockUntil:0,baseMuted:false,autoMuted:false,
+      hold:{start:null,votes:0,last:null,muted:false}};
+  }
+  function commentaryGuard(production, seed, text, env, fresh, newLine, unavailable, now) {
+    if (!env) return production;
+    const recent = sports?.ready && sports.video===State.videoRef && now-sports.at<1500 &&
+      State.lastCcSeenMs-sports.lastRoll<=10000;
+    if (!guard && production.mute && seed && recent) guard=seed;
+    if (!guard) return production;
+    const skipLoss = recent && !env.captionsExist && env.noCcMs<10000 && !env.domAdShowing &&
+      !guard.autoMuted && !guard.baseMuted && now>=guard.adLockUntil;
+    guard.lastCaptionLossEndMs=State.lastCaptionLossEndMs;
+    const {signals,confidence}=scoreFrame(text,skipLoss ? {...env,skipLoss:true} : env,guard,now);
+    const choice=decide(confidence,signals,fresh,newLine,unavailable,guard);
+    const row=modeRecord(choice,confidence,S.confidenceThreshold,guard,0,now);
+    const result=breakHold('hold15',row,signals,newLine,now,guard.hold);
+    guard.autoMuted=result.mute;
+    if (!result.mute && !production.mute) guard=null;
+    if (!result.mute && production.mute && (skipLoss || env.captionsExist))
+      return {...result,reason:skipLoss ? 'COMMENTARY_GAP' : 'COMMENTARY_RETURN'};
+    return result;
+  }
+
+  // Count whole predicted mute intervals, including those crossing a sync. A channel
+  // change, interrupted playback or manual correction must not manufacture an ending.
+  function countShortMutes(rows, continuous, now) {
+    if (!continuous) { shortMute=null; return; }
+    if (rows.production.mute) {
+      if (!previous[0]) shortMute={start:now,avoided:true};
+      if (shortMute && rows.commentaryGuard.mute) shortMute.avoided=false;
+    } else if (shortMute) {
+      const duration=now-shortMute.start;
+      if (duration>0 && duration<=3000) {
+        add('shortMutes');
+        if (shortMute.avoided) add('shortAvoided');
+      }
+      shortMute=null;
+    }
+  }
+
+  function shadowSample(text, signals, confidence, fresh, newLine, unavailable, automatic, playerAd, mild, oldFrame={signals,confidence}, production, now=Date.now(), env, seed) {
     if (!S.shadowMode) return;
     if (fresh) {
       lastKeys = tokens(text);
@@ -1183,6 +1235,8 @@
     if (!continuous) confirmed = null;
     rows.confirmedBreak = confirmedBreak(rows.production,text,signals,fresh,newLine,unavailable,now);
     rows.adaptiveSports = sportsSample(now,continuous);
+    rows.commentaryGuard = commentaryGuard(rows.production,seed,text,env,fresh,newLine,unavailable,now);
+    countShortMutes(rows,continuous,now);
     const predictions = modes.map(name => rows[name].mute);
     if (continuous) {
       const active = Math.max(0, Math.min(now,activeUntil)-Math.max(lastSample,activeFrom));
@@ -1271,6 +1325,7 @@
       Object.keys(holdLimits).map(name => modeLabel(name)+(name==='hold15'?' (production)':'')+' · '+totals[holdField(name,'bridged')]+
         ' gaps bridged · '+totals[holdField(name,'delayed')]+' delayed releases · '+
         (totals[holdField(name,'delayMs')]/1000).toFixed(1)+'s total delay').join('\n')+'\n' +
+      'Commentary Guard · would avoid '+totals.shortAvoided+'/'+totals.shortMutes+' production mutes of 3s or less\n'+
       modes.map(n=>modeLabel(n)+'   '+ Math.round(totals[n+'Muted']/1000)+'s predicted mute · '+
         Math.round(totals[n+'Diff']/1000)+'s different').join('\n') +
       '\n' + (pair ? syncMessage || 'Paired locally · pending upload' : 'Local only');
@@ -1628,7 +1683,7 @@
       _passiveFlushTimer = null;
       if (!clearing && _passiveDirty) {
         kvSet(PASSIVE_LOG_KEY, State.passiveLog);
-        kvSet(PASSIVE_META_KEY, { sessionStart: State.passiveSessionStart, version: '5.4.2' });
+        kvSet(PASSIVE_META_KEY, { sessionStart: State.passiveSessionStart, version: '5.4.3' });
         _passiveDirty = false;
       }
     }, 10000);
@@ -1649,7 +1704,7 @@
       .filter(r => r.event === 'boundary')
       .map(r => ({ type: r.type, t: r.t, trigger: r.trigger }));
     const report = {
-      version: '5.4.2',
+      version: '5.4.3',
       format: 'passive_log',
       sessionStart: new Date(State.passiveSessionStart).toISOString(),
       savedAt: new Date().toISOString(),
@@ -1667,7 +1722,7 @@
     const pad = n => String(n).padStart(2, '0');
     const d = new Date(State.passiveSessionStart);
     const n = new Date();
-    const name = `yttp_passive_${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}-${pad(n.getHours())}${pad(n.getMinutes())}_v5.4.2.json`;
+    const name = `yttp_passive_${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}-${pad(n.getHours())}${pad(n.getMinutes())}_v5.4.3.json`;
     downloadText(name, JSON.stringify(report, null, 2));
     log('Passive log auto-saved:', name, `(${State.passiveLog.length} entries)`);
   }
@@ -2091,6 +2146,7 @@
 
     // Decide mute state
     // Keep the release delay out of the detector's lock, votes and next decision.
+    const seed = gapSeed(env,signals,t);
     const base = decide(confidence, signals, fresh, newLine, unavailable);
     const record = modeRecord(base,confidence,S.confidenceThreshold,State,0,t);
     refreshChannel();
@@ -2100,7 +2156,7 @@
     const automatic = production === record ? base :
       {shouldMute:production.mute, reason:production.reason, phase:State.phase};
     try {
-      shadowSample(ccText, signals, confidence, fresh, newLine, unavailable, base, domAdShowing, allMild, oldFrame, production, t);
+      shadowSample(ccText, signals, confidence, fresh, newLine, unavailable, base, domAdShowing, allMild, oldFrame, production, t, env, seed);
     } catch (error) { log('Shadow sample skipped',error); }
     passiveBoundaryCheck(confidence, automatic, signals);
     if (fresh && automatic.reason === 'PROGRAM_CONFIRMED') State.correctionMuteUntil=0;
@@ -2589,7 +2645,7 @@
     const flags = State.tuningFlags;
     const mutedCount = snaps.filter(s => s.autoMuted).length;
     const report = {
-      version: '5.4.2',
+      version: '5.4.3',
       reportType: 'tuning_session',
       sessionId: 'tuning-' + new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19),
       startTime: new Date(State.tuningStartMs).toISOString(),
@@ -2816,7 +2872,7 @@
 
     panel.innerHTML = _html(`
       <div style="display:flex;align-items:center;gap:8px;padding:10px 12px;border-bottom:1px solid #333;">
-        <div style="font-weight:600;font-size:14px;">YTTV Auto-Mute v5.4.2 — Settings</div>
+        <div style="font-weight:600;font-size:14px;">YTTV Auto-Mute v5.4.3 — Settings</div>
         <div style="margin-left:auto;display:flex;gap:8px;">
           <button id="yttp-save" style="${btnS}">Save & Apply</button>
           <button id="yttp-close" style="${btnS};background:#444">Close</button>
@@ -2969,7 +3025,7 @@
       State.passiveSessionStart = Date.now();
       State.passiveLog = [];
     }
-    passiveEvent('session_start', { version: '5.4.2', url: location.href });
+    passiveEvent('session_start', { version: '5.4.3', url: location.href });
     schedulePassiveFlush();
   }
   startPassiveSaveTimer();
@@ -2986,9 +3042,9 @@
     if (S.passiveLogging) {
       passiveEvent('session_end');
       kvSet(PASSIVE_LOG_KEY, State.passiveLog);
-      kvSet(PASSIVE_META_KEY, { sessionStart: State.passiveSessionStart, version: '5.4.2' });
+      kvSet(PASSIVE_META_KEY, { sessionStart: State.passiveSessionStart, version: '5.4.3' });
       passiveAutoSave();
     }
   });
-  log('Booted v5.4.2',{signals:SignalCollector.signals.length,phraseCategories:Object.keys(PhraseIndex.lists).length,confidenceThreshold:S.confidenceThreshold,hideCaptions:S.hideCaptions,confidenceMeter:S.showConfidenceMeter,hudSlider:S.showHudSlider});
+  log('Booted v5.4.3',{signals:SignalCollector.signals.length,phraseCategories:Object.keys(PhraseIndex.lists).length,confidenceThreshold:S.confidenceThreshold,hideCaptions:S.hideCaptions,confidenceMeter:S.showConfidenceMeter,hudSlider:S.showHudSlider});
 })();

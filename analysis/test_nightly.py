@@ -336,3 +336,41 @@ class Nightly(unittest.TestCase):
                     dict(confirmedBreakDiff=1),dict(adaptiveSportsDiff=60001)]:
             with patch.dict(self.metrics,bad), self.assertRaises(ValueError):
                 nightly.accept(self.packet())
+
+    def test_commentary_guard_reports_and_validation(self):
+        self.metrics.update(dict.fromkeys(nightly.STATUS_FIELDS + nightly.ACTIVITY_FIELDS +
+                                          nightly.HOLD_FIELDS + nightly.FIELDS543, 0))
+        self.metrics.update(productionChanges=2, shortMutes=1, shortAvoided=1, flags=1,
+                            softFlags=1, commentaryGuardCorrect=1, commentaryGuardDiff=2000)
+        for mode in ('production','legacy520','breakHold','hold30','confirmedBreak'):
+            self.metrics[mode+'Muted']=2000
+        nightly.accept(self.packet())
+        example=self.example_flag()
+        example['expected']='show'
+        for name in nightly.MODES543:
+            example['modes'].setdefault(name, dict(example['modes']['production']))
+        example['modes']['production'].update(mute=True,reason='AD_LOCK',lock=44)
+        example['modes']['adaptiveSports'].update(reason='SPORTS_TRACKING',threshold=12,score=18)
+        guard=example['modes']['commentaryGuard']
+        guard.update(reason='COMMENTARY_GAP')
+        nightly.accept(self.flag_packet(example))
+        self.assertIn('Live commentary',' '.join(nightly.flag_lines(example)))
+        guard.update(reason='COMMENTARY_RETURN')
+        nightly.validate_snapshot(example,self.stamp)
+        for bad in [dict(mute=True),dict(lock=30),dict(reason='SPORTS_TRACKING')]:
+            with patch.dict(guard,bad), self.assertRaises(ValueError):
+                nightly.accept(self.flag_packet(example))
+        with patch.dict(example['modes']['conservative'],dict(reason='COMMENTARY_GAP')), self.assertRaises(ValueError):
+            nightly.accept(self.flag_packet(example))
+        legacy=dict.fromkeys(nightly.FIELDS + nightly.STATUS_FIELDS + nightly.ACTIVITY_FIELDS +
+                             nightly.HOLD_FIELDS + nightly.FIELDS542,0)
+        legacy['watched']=90000
+        report='\n'.join(nightly.summarize([legacy,self.metrics],[]))
+        section=report.split('## v5.4.3 comparison')[1]
+        self.assertIn('Same uploads only · 1.0 min',section)
+        self.assertIn('1 entirely avoided by Commentary Guard',section)
+        self.assertIn('| Commentary Guard | 0.0 | 2.0 | 0.0 | 0 | 1/1 |',section)
+        for bad in [dict(shortMutes=0),dict(shortAvoided=2),dict(shortMutes=3),
+                    dict(commentaryGuardActiveMuted=1),dict(commentaryGuardCorrect=2)]:
+            with patch.dict(self.metrics,bad), self.assertRaises(ValueError):
+                nightly.accept(self.packet())

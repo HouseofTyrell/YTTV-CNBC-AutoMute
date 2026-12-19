@@ -859,3 +859,96 @@ test('Adaptive Sports bounds the hold, preserves manual mute and stays off when 
   assert.equal(off.w.api.totals.watched,0);
   assert.equal(off.w.api.shadowFlag('',false),null);
 });
+
+function commentaryReplay(t, options={}) {
+  const p=sportsReplay(t,{confidenceThreshold:65,...options});
+  p.advance('HERE ARE THE TWO TEAMS AT THE LINE OF SCRIMMAGE AFTER THAT LAST PLAY');
+  p.advance('ONE RUN TO THE LEFT AND ANOTHER TO THE RIGHT PUT THE TEAM AT MIDFIELD');
+  let line='THE LINE OF SCRIMMAGE IS CLOSE TO THE FIELD GOAL LINE';
+  for(let i=0;i<24;i++)p.advance(line+=' NOW');
+  p.ui.reviewBtn.click();
+  p.gap=ms=>{for(let i=0;i<ms;i+=100)p.advance('',100);};
+  return p;
+}
+test('Commentary Guard skips short caption-loss locks without changing production or its hold counters',t=>{
+  for (const duration of [6000,8900]) {
+    const p=commentaryReplay(t);
+    p.gap(duration);
+    assert.equal(p.video.muted,true);
+    const snap=p.w.api.shadowFlag('',true,true);
+    assert.equal(Object.keys(snap.modes).length,11);
+    assert.equal(snap.modes.production.mute,true);
+    assert.equal(snap.modes.commentaryGuard.mute,false);
+    assert.equal(snap.modes.commentaryGuard.reason,'COMMENTARY_GAP');
+    assert.equal(snap.modes.commentaryGuard.lock,0);
+    assert.equal(p.w.api.totals.commentaryGuardCorrect,1);
+    assert.equal(p.w.api.totals.productionCorrect,0);
+    p.cc.style.bottom='10px';
+    for(let i=0;i<8;i++)p.advance('THE FIELD IS OPEN AND THE BALL WAS PASSED TO THE LEFT SIDE',100);
+    const recovered=p.w.api.shadowFlag('',true,true);
+    assert.equal(recovered.modes.production.score,68);
+    assert.equal(recovered.modes.commentaryGuard.reason,'COMMENTARY_RETURN');
+    assert.equal(recovered.modes.commentaryGuard.mute,false);
+    assert.equal(p.w.api.totals.commentaryGuardActiveDiff,p.w.api.totals.productionMuted);
+    p.cc.style.bottom='';
+    p.advance('and we are back',100);
+    assert.equal(p.w.api.predictions[0],false);
+    assert.equal(p.w.api.predictions[10],false);
+    assert.equal(p.w.api.totals.shortMutes,Number(duration===6000));
+    assert.equal(p.w.api.totals.shortAvoided,Number(duration===6000));
+    assert.equal(p.w.api.totals.hold15Delayed,0);
+    assert.equal(p.w.api.totals.hold15Bridged,0);
+  }
+});
+test('Commentary Guard respects real ad signals, expiry, manual hold and feedback',t=>{
+  for(const action of ['marker','break','timeout','correct','manual','channel','seek']){
+    const p=commentaryReplay(t,{startMuted:action==='manual'});
+    p.gap(6500);
+    assert.equal(p.w.api.predictions[10],false);
+    if(action==='manual'){
+      p.advance('and we are back');
+      assert.equal(p.video.muted,true);
+      assert.equal(p.s.manualMuteActive,true);
+      continue;
+    }
+    if(action==='correct'){
+      p.ui.flagBtn.click();
+      assert.equal(p.video.muted,false);
+      // Case changes can restart a detector mute. A viewer override still owns audio.
+      p.advance('ordinary play');
+      assert.equal(p.w.api.predictions[10],p.w.api.predictions[0]);
+      assert.equal(p.video.muted,false);
+      p.advance('and we are back');
+      assert.equal(p.w.api.predictions[10],false);
+      assert.equal(p.w.api.totals.shortMutes,0);
+      continue;
+    }
+    if(action==='timeout'){
+      p.gap(3400);
+      assert.equal(p.w.api.predictions[10],false);
+      p.gap(100);
+    }
+    if(action==='marker'){
+      p.video.parentElement.classList.add('ad-showing');
+      p.advance('',100);
+    }
+    if(action==='break')p.advance('back after this',100);
+    if(action==='channel'){p.video.parentElement.dataset.networkName='ESPN';p.advance('');}
+    if(action==='seek'){p.video.currentTime+=22;p.advance('');}
+    assert.equal(p.w.api.predictions[10],true,action);
+    assert.equal(p.video.muted,true);
+  }
+});
+test('Commentary Guard follows production outside commentary and counts complete predictions only',t=>{
+  const p=sportsReplay(t);
+  for(let i=0;i<20;i++)p.advance('ordinary words');
+  for(let i=0;i<6;i++)p.advance('');
+  assert.equal(p.w.api.predictions[0],true);
+  assert.equal(p.w.api.predictions[10],true);
+  p.advance('and we are back');
+  assert.equal(p.w.api.totals.shortMutes,1);
+  assert.equal(p.w.api.totals.shortAvoided,0);
+  p.advance('back after this');
+  p.advance('and we are back',3000);
+  assert.equal(p.w.api.totals.shortMutes,1);
+});

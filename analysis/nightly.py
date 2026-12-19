@@ -51,7 +51,10 @@ FIELDS541 = FIELDS53 + ['confirmedBreak'+suffix for suffix in
 MODES542 = MODES541 + ['adaptiveSports']
 FIELDS542 = FIELDS541 + ['adaptiveSports'+suffix for suffix in
                         ('Muted','Diff','Changes','Correct','ActiveMuted','ActiveDiff')]
-LABELS = {'adaptiveSports':'Adaptive Sports', 'confirmedBreak':'Confirmed Break', 'legacy520':'v5.2.0', 'legacy516':'v5.1.6', 'hold15':'Break Hold 15s', 'hold30':'Break Hold 30s',
+MODES543 = MODES542 + ['commentaryGuard']
+FIELDS543 = FIELDS542 + ['shortMutes', 'shortAvoided'] + ['commentaryGuard'+suffix for suffix in
+                        ('Muted','Diff','Changes','Correct','ActiveMuted','ActiveDiff')]
+LABELS = {'commentaryGuard':'Commentary Guard', 'adaptiveSports':'Adaptive Sports', 'confirmedBreak':'Confirmed Break', 'legacy520':'v5.2.0', 'legacy516':'v5.1.6', 'hold15':'Break Hold 15s', 'hold30':'Break Hold 30s',
           'breakHold':'Break Hold', 'production':'Production'}
 
 SPORTS_REASONS = {
@@ -63,6 +66,8 @@ SPORTS_REASONS = {
 }
 REASONS = {
     **SPORTS_REASONS,
+    'COMMENTARY_GAP': 'Live commentary, ignoring caption loss alone for up to 10 seconds',
+    'COMMENTARY_RETURN': 'Captions resumed without the production mute after a gap',
     'CONFIRMED_BREAK': 'User marked ad, waiting for explicit return or two specific program lines',
     'corroborated': 'Multiple program cues during lock',
     'CC_EXTENSION': 'Caption outage grace period',
@@ -105,7 +110,7 @@ def validate_snapshot(s, stamp):
         if s['modes'] or s['signals']:
             raise ValueError()
         return
-    if set(s['modes']) not in (set(MODES), set(ALL_MODES), set(MODES52), set(MODES53), set(MODES541), set(MODES542)):
+    if set(s['modes']) not in (set(MODES), set(ALL_MODES), set(MODES52), set(MODES53), set(MODES541), set(MODES542), set(MODES543)):
         raise ValueError()
     for name, m in s['modes'].items():
         if (not isinstance(m, dict) or set(m) != set('mute score threshold reason bonus lock votes'.split()) or
@@ -120,6 +125,9 @@ def validate_snapshot(s, stamp):
         if name == 'adaptiveSports' and (m['threshold'] != 12 or not 0 <= m['score'] <= 41 or
                 m['votes'] or m['mute'] != (m['reason'] == 'SPORTS_BREAK') or
                 m['mute'] != bool(m['lock'])):
+            raise ValueError()
+        if m['reason'] in ('COMMENTARY_GAP', 'COMMENTARY_RETURN') and (
+                name != 'commentaryGuard' or m['mute'] or m['lock'] or not s['modes']['production']['mute']):
             raise ValueError()
         if m['reason'] == 'CONFIRMED_BREAK' and (
                 name != 'confirmedBreak' or not m['mute'] or not 1 <= m['lock'] <= 90 or m['votes'] > 1):
@@ -239,7 +247,8 @@ def accept(data, address=None):
             set(FIELDS + STATUS_FIELDS + ACTIVITY_FIELDS + HOLD_FIELDS + FIELDS52),
             set(FIELDS + STATUS_FIELDS + ACTIVITY_FIELDS + HOLD_FIELDS + FIELDS53),
             set(FIELDS + STATUS_FIELDS + ACTIVITY_FIELDS + HOLD_FIELDS + FIELDS541),
-            set(FIELDS + STATUS_FIELDS + ACTIVITY_FIELDS + HOLD_FIELDS + FIELDS542)):
+            set(FIELDS + STATUS_FIELDS + ACTIVITY_FIELDS + HOLD_FIELDS + FIELDS542),
+            set(FIELDS + STATUS_FIELDS + ACTIVITY_FIELDS + HOLD_FIELDS + FIELDS543)):
         raise ValueError()
     if any(type(v) is not int or not (-1 if k == 'playerMuted' else 0) <= v <= 86400000
            for k, v in counts.items()):
@@ -251,7 +260,14 @@ def accept(data, address=None):
             raise ValueError()
     modes = MODES52 if 'legacy516Muted' in counts else ALL_MODES if 'bridged' in counts else MODES
     if 'legacy520Muted' in counts:
-        modes = MODES542 if 'adaptiveSportsMuted' in counts else MODES541 if 'confirmedBreakMuted' in counts else MODES53
+        if 'commentaryGuardMuted' in counts:
+            modes = MODES543
+            if not counts['shortAvoided'] <= counts['shortMutes'] <= counts['productionChanges']:
+                raise ValueError()
+        elif 'adaptiveSportsMuted' in counts:
+            modes = MODES542
+        else:
+            modes = MODES541 if 'confirmedBreakMuted' in counts else MODES53
         # The unheld detector and 6s hold release before the 15s production hold.
         # The 30s hold releases last. Disagreements are relative to production.
         for prefix in ('', 'Active'):
@@ -384,7 +400,8 @@ def report(now=None):
 
 
 def summarize(batches, snapshots):
-    totals = dict.fromkeys(FIELDS + STATUS_FIELDS + ACTIVITY_FIELDS + HOLD_FIELDS + FIELDS52 + FIELDS542, 0)
+    totals = dict.fromkeys(FIELDS + STATUS_FIELDS + ACTIVITY_FIELDS + HOLD_FIELDS + FIELDS52 + FIELDS543, 0)
+    guarded = dict.fromkeys(totals, 0)
     sports = dict.fromkeys(totals, 0)
     confirmed = dict.fromkeys(totals, 0)
     promoted = dict.fromkeys(totals, 0)
@@ -404,7 +421,9 @@ def summarize(batches, snapshots):
             latest = counts
         for field, value in counts.items():
             totals[field] += value
-            if 'adaptiveSportsMuted' in counts:
+            if 'commentaryGuardMuted' in counts:
+                guarded[field] += value
+            elif 'adaptiveSportsMuted' in counts:
                 sports[field] += value
             elif 'confirmedBreakMuted' in counts:
                 confirmed[field] += value
@@ -447,7 +466,8 @@ def summarize(batches, snapshots):
             out.append(f"| {label} | {paired[m+'Muted']/1000:.1f} | {paired[m+'Changes']} | "
                        f"{paired[m+'ActiveDiff']/1000:.1f} | {matched} |")
     for version, data, mode_names in [('v5.2',current,MODES52), ('v5.3',promoted,MODES53),
-                                      ('v5.4.1',confirmed,MODES541), ('v5.4.2',sports,MODES542)]:
+                                      ('v5.4.1',confirmed,MODES541), ('v5.4.2',sports,MODES542),
+                                      ('v5.4.3',guarded,MODES543)]:
         if not (data['watched'] or data['flags']):
             continue
         out.extend(['', f'## {version} comparison', '',
@@ -459,6 +479,10 @@ def summarize(batches, snapshots):
             matched = f"{data[m+'Correct']}/{data['flags']}" if data['flags'] else 'None labeled'
             out.append(f"| {label} | {data[m+'Muted']/1000:.1f} | {data[m+'Diff']/1000:.1f} | "
                        f"{data[m+'ActiveDiff']/1000:.1f} | {data[m+'Changes']} | {matched} |")
+        if 'commentaryGuard' in mode_names:
+            out.extend(['', f"Production mutes of 3s or less · {data['shortMutes']} predicted · "
+                        f"{data['shortAvoided']} entirely avoided by Commentary Guard. "
+                        "Predictions only. Excludes interrupted or manually corrected intervals."])
         out.extend(['', '| Hold | Gaps bridged | Delayed releases | Total release delay (s) |',
                     '|---|---:|---:|---:|'])
         for seconds, mode in [(6,'breakHold'), (15,'hold15'), (30,'hold30')]:
