@@ -718,3 +718,65 @@ test('channel reporting ignores captions and unrelated logos, handles conflicts 
   p.video.parentElement.insertAdjacentHTML('beforeend','<img class="network-logo" alt="CNBC logo">');
   assert.match(read(),/CNBC/);
 });
+
+test('Confirmed Break stays muted through ad dialogue after correction without changing the player',t=>{
+  const p=player(t,{volumeRampMs:0});
+  p.step('ordinary speech');
+  p.ui.flagBtn.click();
+  const first=p.saved.yttp_feedback_log.at(-1).snapshot;
+  assert.equal(first.modes.confirmedBreak.mute,false);
+  assert.equal(p.w.api.totals.confirmedBreakCorrect,0);
+  for(let i=0;i<12;i++)p.step('>> speaking now '+i,1000);
+  assert.equal(p.video.muted,false);
+  assert.equal(p.w.api.predictions[0],false);
+  assert.equal(p.w.api.predictions[8],true);
+  p.ui.flagBtn.click();
+  const second=p.saved.yttp_feedback_log.at(-1).snapshot;
+  assert.equal(second.modes.confirmedBreak.reason,'CONFIRMED_BREAK');
+  assert.equal(second.modes.confirmedBreak.votes,0);
+  assert.equal(second.modes.confirmedBreak.lock,78);
+  assert.equal(p.w.api.totals.confirmedBreakCorrect,1);
+  p.step('and we are back');
+  assert.equal(p.w.api.predictions[8],false);
+  assert.equal(p.video.muted,false);
+});
+
+test('Confirmed Break needs distinct timely play-by-play after a soft flag',t=>{
+  const p=player(t);
+  p.step('hello');
+  p.ui.softFlagBtn.click();
+  p.step('first and ten');
+  p.step('first and ten at the yard line',1000);
+  assert.equal(p.w.api.predictions[8],true);
+  assert.equal(p.video.muted,false);
+  for(let i=0;i<8;i++)p.step(undefined,1000);
+  p.step('at the line of scrimmage');
+  assert.equal(p.w.api.predictions[8],true);
+  p.step('third and 7');
+  assert.equal(p.w.api.predictions[8],false);
+  assert.equal(p.w.api.totals.confirmedBreakMuted,p.w.api.totals.productionMuted+p.w.api.totals.confirmedBreakDiff);
+});
+
+test('Confirmed Break expires at 90 seconds, clears on show feedback, gaps and route changes',t=>{
+  const p=player(t);
+  p.step('hello');
+  p.ui.softFlagBtn.click();
+  for(let i=1;i<=90;i++){
+    p.step('>> dialogue '+i,1000);
+    assert.equal(p.w.api.predictions[8],i<90);
+  }
+  p.ui.flagBtn.click();
+  p.step('>> hello');
+  p.ui.flagBtn.click();
+  p.step('ordinary speech');
+  assert.equal(p.w.api.predictions[8],false);
+  p.ui.softFlagBtn.click();
+  p.step('ordinary speech',4000);
+  assert.equal(p.w.api.predictions[8],false);
+  p.ui.softFlagBtn.click();
+  p.step('ordinary speech');
+  assert.equal(p.w.api.predictions[8],true);
+  p.w.history.pushState({},'', '/watch/another');
+  p.step('ordinary speech');
+  assert.equal(p.w.api.predictions[8],false);
+});
