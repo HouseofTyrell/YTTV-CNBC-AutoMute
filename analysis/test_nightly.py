@@ -255,3 +255,29 @@ class Nightly(unittest.TestCase):
         nightly.initialize()
         with sqlite3.connect(nightly.ROOT/'stats.sqlite') as db:
             self.assertEqual(db.execute('SELECT source FROM batches').fetchone()[0], 'unassigned')
+
+    def test_channels_across_devices_with_unknown_legacy_and_flag(self):
+        def submit(uid, channel, address, **payload):
+            iv = os.urandom(12)
+            msg = dict(id=uid*32, stamp=self.stamp, channel=channel, **payload)
+            nightly.accept(iv + AESGCM(self.key).encrypt(iv,json.dumps(msg).encode(),b'yttv-1'), address)
+        first, second = '192.168.1.10','192.168.1.11'
+        nightly.accept(self.packet(), first)
+        submit('c','CNBC',first,metrics=self.metrics)
+        submit('d','CNBC',second,metrics=self.metrics)
+        submit('e','ESPN',first,metrics=self.metrics)
+        submit('f','ESPN',first,snapshot=self.example_flag())
+        for bad in ['Private program', '../report', 'CNN\n', None, ['CNBC']]:
+            with self.assertRaises(ValueError):
+                submit('1',bad,first,metrics=self.metrics)
+        now = dt.datetime.now()
+        end = now.replace(hour=2, minute=0, second=0, microsecond=0)
+        report = nightly.report(end if end>now else end+dt.timedelta(days=1))
+        def read(name):
+            return next((nightly.ROOT/'reports').glob('*-channel-'+name+'.md')).read_text()
+        self.assertIn('Playback 4.0 min',report)
+        self.assertIn('Playback 2.0 min',read('cnbc'))
+        self.assertIn('Playback 1.0 min',read('unknown'))
+        self.assertNotIn('labeled ad',read('cnbc'))
+        self.assertIn('labeled ad',read('espn'))
+        self.assertIn(' · ESPN',read('espn'))
