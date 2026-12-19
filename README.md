@@ -8,11 +8,11 @@
 
 A Tampermonkey/Greasemonkey userscript that automatically mutes advertisements on YouTube TV using signal-aggregation confidence scoring.
 
-## Shadow testing and overnight reports (5.3)
+## Shadow testing and overnight reports (5.4)
 
 **Settings → Tuning → Shadow results and overnight reports** shows the session totals. Local shadow testing is enabled by default. The first three candidates reuse the production signals and score, then track their own lock, votes and decisions. Aggressive lowers the threshold by five points, conservative raises it by five, and adaptive adds 20 points on a repeat fingerprint. Only production controls audio. No settings are promoted automatically.
 
-**Production (v5.3.0)** uses Break Hold 15s, even when shadow testing is off. It starts muting when [v5.2.0](https://github.com/HouseofTyrell/YTTV-CNBC-AutoMute/tree/bac2d1ae3d41666668af0de48a19b4ac76ae5e39) does. When v5.2.0 would release, production waits up to 15 seconds for confirmation. An explicit return, a recognized show correction or a program quorum releases immediately. Two distinct program captions without conflicting ad cues also release the hold. **Unmute show** cancels the wait. Channel changes and playback interruptions reset the hold.
+**Production (v5.4.0)** uses Break Hold 15s, even when shadow testing is off. It starts muting when [v5.2.0](https://github.com/HouseofTyrell/YTTV-CNBC-AutoMute/tree/bac2d1ae3d41666668af0de48a19b4ac76ae5e39) does. When v5.2.0 would release, production waits up to 15 seconds for confirmation. An explicit return, a recognized show correction or a program quorum releases immediately. Two distinct program captions without conflicting ad cues also release the hold. **Unmute show** cancels the wait. Channel changes and playback interruptions reset the hold.
 
 **v5.2.0** runs as a shadow using the detector decision before that wait. The 6s and 30s shadows start their timers from the same decision. **v5.1.6** continues scoring independently. All modes see the same player and caption observations.
 
@@ -32,7 +32,13 @@ The collector groups encrypted uploads by the LAN address it sees. It stores a p
 
 The combined `latest.md` links to dated reports for each source with separate activity, manual hold, mode comparisons and individual flags. Concurrent playback contributes time for each PC. Older uploads without a source remain unassigned. No threshold changes or fingerprint transfers happen automatically.
 
-These are device groupings on a direct LAN. A new DHCP address splits history, a reused address can change which PC a label represents and devices behind a shared proxy can appear together. No channel, title or viewing URL is collected. A PC switching programs keeps the same source label.
+These are device groupings on a direct LAN. A new DHCP address splits history, a reused address can change which PC a label represents and devices behind a shared proxy can appear together. A PC switching programs keeps the same source label.
+
+### Automatic channel reporting
+
+Version 5.4 adds a channel label to each encrypted playback batch and flag. Open **Settings → Tuning → Shadow results and overnight reports** to see the current label. **Auto** checks player network labels, logos and media metadata against a fixed list of network names. It also recognizes selected local affiliates and exact network segments in the tab title. Missing, unsupported or ambiguous labels fall back to **Unknown**. You can select a channel for the current watch if detection misses. The override clears on a new watch or reload.
+
+The collector accepts only known channel names. Page titles, raw metadata, captions and URLs stay local. Channel changes split pending playback totals and queued flags retain their original channel. Detection runs about once per second and again at feedback time. Channel information affects reporting only. The overnight summary links to per-channel reports across devices as well as per-device reports. Older uploads remain under Unknown. v5.4 uses the same detector comparison as v5.3.
 
 Version 5.1.2 adds script manual hold and the video element’s muted property at batch creation (1 on, 0 off, -1 for no player). These values cannot show system or tab volume. Each encrypted summary includes sampled playback milliseconds under manual hold, separate correction and flag-only counts, and the combined number of flags while held. Older uploads remain valid with status unknown. Use **Send summary now** for an immediate snapshot.
 
@@ -200,4 +206,4 @@ Developed for CNBC and financial news viewers on YouTube TV. Optimized for finan
 
 ---
 
-**Current script version**: 5.3.0
+**Current script version**: 5.4.0
