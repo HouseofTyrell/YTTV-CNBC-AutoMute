@@ -306,3 +306,33 @@ class Nightly(unittest.TestCase):
         self.metrics['confirmedBreakDiff'] = 0
         with self.assertRaises(ValueError):
             nightly.accept(self.packet())
+
+    def test_adaptive_sports_own_cohort_and_limits(self):
+        self.metrics.update(dict.fromkeys(nightly.STATUS_FIELDS + nightly.ACTIVITY_FIELDS +
+                                          nightly.HOLD_FIELDS + nightly.FIELDS542, 0))
+        self.metrics.update(adaptiveSportsMuted=20000, adaptiveSportsDiff=20000,
+                            flags=1, softFlags=1, adaptiveSportsCorrect=1)
+        nightly.accept(self.packet())
+        example = self.example_flag()
+        for name in nightly.MODES542:
+            example['modes'].setdefault(name, dict(example['modes']['production']))
+        mode = example['modes']['adaptiveSports']
+        mode.update(mute=True, reason='SPORTS_BREAK', lock=240, score=12, threshold=12)
+        nightly.accept(self.flag_packet(example))
+        legacy = dict.fromkeys(nightly.FIELDS + nightly.STATUS_FIELDS + nightly.ACTIVITY_FIELDS +
+                               nightly.HOLD_FIELDS + nightly.FIELDS541, 0)
+        legacy['watched']=90000
+        report = '\n'.join(nightly.summarize([legacy, self.metrics], []))
+        section = report.split('## v5.4.2 comparison')[1]
+        self.assertIn('Same uploads only · 1.0 min',section)
+        self.assertIn('| Adaptive Sports | 20.0 | 20.0 | 0.0 | 0 | 1/1 |',section)
+        self.assertIn('lock 240s',' '.join(nightly.flag_lines(example)))
+        for bad in [dict(lock=241),dict(lock=0),dict(score=42),dict(reason='AD_LOCK'),dict(mute=False)]:
+            with patch.dict(mode,bad), self.assertRaises(ValueError):
+                nightly.accept(self.flag_packet(example))
+        with patch.dict(example['modes']['production'],dict(lock=240)), self.assertRaises(ValueError):
+            nightly.accept(self.flag_packet(example))
+        for bad in [dict(adaptiveSportsActiveMuted=100),dict(adaptiveSportsCorrect=2),
+                    dict(confirmedBreakDiff=1),dict(adaptiveSportsDiff=60001)]:
+            with patch.dict(self.metrics,bad), self.assertRaises(ValueError):
+                nightly.accept(self.packet())

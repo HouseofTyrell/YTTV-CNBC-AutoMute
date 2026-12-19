@@ -12,7 +12,11 @@ A Tampermonkey/Greasemonkey userscript that automatically mutes advertisements o
 
 **Settings → Tuning → Shadow results and overnight reports** shows the session totals. Local shadow testing is enabled by default. The first three candidates reuse the production signals and score, then track their own lock, votes and decisions. Aggressive lowers the threshold by five points, conservative raises it by five, and adaptive adds 20 points on a repeat fingerprint. Only production controls audio. No settings are promoted automatically.
 
-**Production (v5.4.1)** uses Break Hold 15s, even when shadow testing is off. It starts muting when [v5.2.0](https://github.com/HouseofTyrell/YTTV-CNBC-AutoMute/tree/bac2d1ae3d41666668af0de48a19b4ac76ae5e39) does. When v5.2.0 would release, production waits up to 15 seconds for confirmation. An explicit return, a recognized show correction or a program quorum releases immediately. Two distinct program captions without conflicting ad cues also release the hold. **Unmute show** cancels the wait. Channel changes and playback interruptions reset the hold.
+**Production (v5.4.2)** uses Break Hold 15s, even when shadow testing is off. It starts muting when [v5.2.0](https://github.com/HouseofTyrell/YTTV-CNBC-AutoMute/tree/bac2d1ae3d41666668af0de48a19b4ac76ae5e39) does. When v5.2.0 would release, production waits up to 15 seconds for confirmation. An explicit return, a recognized show correction or a program quorum releases immediately. Two distinct program captions without conflicting ad cues also release the hold. **Unmute show** cancels the wait. Channel changes and playback interruptions reset the hold.
+
+**Adaptive Sports** is a separate shadow in v5.4.2. It watches caption changes about once per second on any channel, including local ABC affiliates. It needs at least 12 rolling updates in 40 seconds to establish a commentary pattern. If rolling stops for over 10 seconds, a fresh replacement with at least two replacements in the past 12 seconds predicts a break. The pattern expires after 60 seconds without a rolling update. Missing captions alone cannot start a mute. The first rolling update ends a predicted break, with a hard limit of four minutes. Playback interruptions, seeks and channel changes clear the history.
+
+To test, leave CC and shadow mode enabled, select **Passive** when you start watching and use **Flag only** for an incorrect production decision. Use **Mute ad** or **Unmute show** to correct playback too. In **Recent flags**, the sports score counts rolling updates out of the 12 needed to establish commentary. A lock shows the remaining safety timeout. Flags never change this shadow's decision. Its predictions stay separate from the fingerprint-based Adaptive shadow. The v5.4.2 report compares all ten modes on the same uploads. Update the collector before the userscript. Earlier uploads and existing pairing remain compatible.
 
 **Confirmed Break** is a shadow only. After a scored ad correction or ad-only flag, it predicts mute for up to 90 seconds, even if production would start playing. Each new ad label restarts the timer after its snapshot is recorded. A show label, clear return phrase, learned show correction or two distinct program captions within eight seconds end the extra hold. The two captions can include named anchors, segments, recognized program phrases or football cues such as “third and 7” and “line of scrimmage.” Speaker changes and conversational tone alone never qualify. Conflicting ad signals clear the pending vote. Playback gaps and channel changes reset the comparison.
 
@@ -210,4 +214,4 @@ Developed for CNBC and financial news viewers on YouTube TV. Optimized for finan
 
 ---
 
-**Current script version**: 5.4.1
+**Current script version**: 5.4.2

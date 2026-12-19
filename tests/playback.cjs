@@ -780,3 +780,82 @@ test('Confirmed Break expires at 90 seconds, clears on show feedback, gaps and r
   p.step('ordinary speech');
   assert.equal(p.w.api.predictions[8],false);
 });
+
+function sportsReplay(t, settings={}) {
+  const p=player(t,settings);
+  p.video.parentElement.dataset.networkName='ABC';
+  const step=(line,ms=1000)=>{
+    p.video.currentTime+=ms/1000;
+    p.step(line,ms);
+  };
+  function prepare() {
+    step('game');
+    let line='the ball';
+    step(line);
+    for(let i=0;i<12;i++) step(line+=' down');
+    for(let i=0;i<10;i++) step('block '+i);
+  }
+  return {...p,advance:step,prepare};
+}
+test('Adaptive Sports independently predicts the break and releases on first rolling return',t=>{
+  const p=sportsReplay(t);
+  p.prepare();
+  assert.equal(p.w.api.predictions[9],false);
+  p.advance('other line');
+  const snap=p.w.api.shadowFlag('',false,true);
+  assert.equal(snap.channel,'ABC');
+  assert.equal(snap.modes.adaptiveSports.reason,'SPORTS_BREAK');
+  assert.equal(snap.modes.adaptiveSports.lock,240);
+  assert.equal(snap.modes.adaptiveSports.score,12);
+  assert.equal(snap.modes.production.mute,false);
+  assert.equal(p.video.muted,false);
+  assert.equal(p.w.api.totals.adaptiveSportsCorrect,1);
+  p.advance('short passage');
+  p.advance('short passage continued');
+  assert.equal(p.w.api.shadowFlag('',true,true).modes.adaptiveSports.reason,'SPORTS_RETURN');
+  assert.equal(p.w.api.totals.adaptiveSportsMuted,2000);
+  assert.equal(p.w.api.totals.adaptiveSportsActiveMuted,2000);
+  assert.equal(p.w.api.totals.adaptiveSportsDiff,2000);
+  assert.equal(p.w.api.totals.adaptiveSportsCorrect,2);
+  assert.equal(p.video.muted,false);
+  p.ui.settingsBtn.click();
+  p.d.querySelector('#shadowTitle').click();
+  assert.match(p.d.querySelector('#shadowStats').textContent,/Adaptive Sports/);
+});
+test('Adaptive Sports ignores caption loss alone and extra polls, resets on seek, gap and channel change',t=>{
+  for (const event of ['missing','seek','gap','channel','stall','player']) {
+    const p=sportsReplay(t);
+    p.prepare();
+    if(event==='missing'){
+      for(let i=0;i<30;i++) p.advance('');
+      assert.equal(p.w.api.predictions[9],false);
+      continue;
+    }
+    p.advance('other line');
+    assert.equal(p.w.api.predictions[9],true);
+    for(let i=0;i<4;i++)p.step('other line continued',100);
+    assert.equal(p.w.api.predictions[9],true);
+    if(event==='seek')p.video.currentTime+=20;
+    if(event==='channel')p.video.parentElement.dataset.networkName='ESPN';
+    if(event==='player')p.video.replaceWith(p.video.cloneNode());
+    if(event==='stall')p.step('unrelated',1000);
+    else p.advance('unrelated',event==='gap'?3000:1000);
+    assert.equal(p.w.api.predictions[9],false,event);
+  }
+});
+test('Adaptive Sports bounds the hold, preserves manual mute and stays off when shadows are disabled',t=>{
+  const p=sportsReplay(t,{startMuted:true});
+  p.prepare();
+  p.advance('other line');
+  for(let i=1;i<=240;i++){
+    p.advance('new '+i);
+    assert.equal(p.w.api.predictions[9],i<240);
+  }
+  assert.equal(p.w.api.shadowFlag('',true).modes.adaptiveSports.reason,'SPORTS_LIMIT');
+  assert.equal(p.video.muted,true);
+  assert.equal(p.s.manualMuteActive,true);
+  const off=sportsReplay(t,{shadowMode:false});
+  off.prepare();off.advance('other line');
+  assert.equal(off.w.api.totals.watched,0);
+  assert.equal(off.w.api.shadowFlag('',false),null);
+});

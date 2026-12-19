@@ -2,7 +2,7 @@
 // @name         YTTV Auto-Mute (v5.1.0)
 // @namespace    http://tampermonkey.net/
 // @description  Mute YouTube TV commercial breaks using captions and player signals. Includes optional start muted and local diagnostics.
-// @version      5.4.1
+// @version      5.4.2
 // @updateURL    https://raw.githubusercontent.com/HouseofTyrell/YTTV-CNBC-AutoMute/main/youtubetv-auto-mute.user.js
 // @downloadURL  https://raw.githubusercontent.com/HouseofTyrell/YTTV-CNBC-AutoMute/main/youtubetv-auto-mute.user.js
 // @match        https://tv.youtube.com/watch/*
@@ -820,8 +820,9 @@
 
   // Each candidate keeps separate decision history. Only production calls setMuted.
   const holdLimits = {breakHold:6000, hold15:15000, hold30:30000};
-  const modes = ['production','aggressive','conservative','adaptive','breakHold','legacy516','legacy520','hold30','confirmedBreak'];
-  const modeLabel = name => name === 'confirmedBreak' ? 'Confirmed Break' :
+  const modes = ['production','aggressive','conservative','adaptive','breakHold','legacy516','legacy520','hold30','confirmedBreak','adaptiveSports'];
+  const modeLabel = name => name === 'adaptiveSports' ? 'Adaptive Sports' :
+    name === 'confirmedBreak' ? 'Confirmed Break' :
     name === 'legacy520' ? 'v5.2.0' :
     name === 'legacy516' ? 'v5.1.6' :
     holdLimits[name] ? 'Break Hold ' + holdLimits[name]/1000 + 's' : name;
@@ -943,6 +944,7 @@
     if (next === channel) return;
     sealMetrics();
     channel = next;
+    sports = null;
     confirmed = null;
     // Never count an interval spanning a channel boundary or score the prior channel's frame.
     previous = lastEvaluation = null;
@@ -975,11 +977,12 @@
       bonus, lock:Math.max(0, Math.ceil(((decision.reason === 'CC_EXTENSION' ? state.graceUntil : state.adLockUntil)-Math.max(now,Date.now()))/1000)), votes:state.programVotes};
   }
   let previousHold = false, previous, candidates, lastSample, matched, lastKeys, lastHit;
-  let holds, baseline, confirmed = null;
+  let holds, baseline, confirmed = null, sports = null;
   function resetHolds() {
     holds = Object.fromEntries(Object.keys(holdLimits).map(name => [name,{start:null,votes:0,last:null,muted:false}]));
   }
   function resetShadow() {
+    sports = null;
     confirmed = null;
     previous = null;
     resetHolds();
@@ -1081,6 +1084,64 @@
       votes:confirmed.voteAt ? 1 : 0};
   }
 
+  // Sample the same rendered caption changes as the VM lab, about once per second.
+  // No channel assumptions, correction history, confidence score or audio access.
+  function sportsShape(previous, text) {
+    if (!text || !previous || text === previous) return 0;
+    if (text.startsWith(previous)) return 1;
+    const old = previous.split(' '), words = text.split(' ');
+    for (let n=Math.min(old.length,words.length); n>=2; n--)
+      if (old.slice(-n).join(' ') === words.slice(0,n).join(' ')) return 1;
+    return 2;
+  }
+  function sportsStep(s, now, shape) {
+    const expired = s.until && now >= s.until;
+    if (expired) { s.until = 0; s.ready = false; }
+    if (shape) s.history.push({at:now,shape});
+    while (s.history.length && now-s.history[0].at > 40000) s.history.shift();
+    const rolls = s.history.filter(h=>h.shape===1).length;
+    const returned = shape===1 && !!s.until;
+    if (shape===1) {
+      s.until = 0;
+      s.lastRoll = now;
+      s.ready = rolls >= 12;
+    }
+    const gap = now-s.lastRoll;
+    if (s.ready && gap>=60000) s.ready=false;
+    if (!s.until && s.ready && gap>10000 && shape===2 &&
+        s.history.filter(h=>h.shape===2 && now-h.at<12000).length>=2) {
+      s.until = now+240000;
+      s.ready = false;
+    }
+    return {mute:!!s.until, score:rolls, threshold:12, bonus:0, votes:0,
+      lock:s.until ? Math.ceil((s.until-now)/1000) : 0,
+      reason:s.until ? 'SPORTS_BREAK' : returned ? 'SPORTS_RETURN' : expired ? 'SPORTS_LIMIT' :
+        s.ready ? 'SPORTS_TRACKING' : 'SPORTS_WARMUP'};
+  }
+  function sportsSample(now, continuous) {
+    const video=State.videoRef, position=video?.currentTime*1000;
+    const elapsed=now-sports?.at;
+    const advance=position-sports?.position;
+    if (!continuous || !sports || sports.video!==video || elapsed<0 || elapsed>2500 ||
+        !Number.isFinite(position) || video.playbackRate!==1 ||
+        (elapsed>=1000 && (advance<100 || Math.abs(advance-elapsed)>=800))) {
+      sports={video, at:now, position, history:[], lastRoll:0, ready:false, until:0, text:''};
+      sports.row=sportsStep(sports,now,0);
+    } else if (elapsed>=1000) {
+      const cc=video.closest('.html5-video-player')?.querySelector(
+        '.ytp-caption-window-container,.caption-window,.ytp-caption-window');
+      const lines=cc?.querySelectorAll('.caption-visual-line');
+      const raw=lines?.length ? [...lines].map(node=>node.textContent).join(' ') : cc?.textContent;
+      const text=(raw||'').toLowerCase().replace(/\s+/g,' ').trim().slice(-500);
+      const shape=sportsShape(sports.text,text);
+      sports.at=now;
+      sports.position=position;
+      sports.text=text;
+      sports.row=sportsStep(sports,now,shape);
+    }
+    return sports.row;
+  }
+
   function shadowSample(text, signals, confidence, fresh, newLine, unavailable, automatic, playerAd, mild, oldFrame={signals,confidence}, production, now=Date.now()) {
     if (!S.shadowMode) return;
     if (fresh) {
@@ -1121,6 +1182,7 @@
       rows[name] = breakHold(name, legacy520, signals, newLine, now);
     if (!continuous) confirmed = null;
     rows.confirmedBreak = confirmedBreak(rows.production,text,signals,fresh,newLine,unavailable,now);
+    rows.adaptiveSports = sportsSample(now,continuous);
     const predictions = modes.map(name => rows[name].mute);
     if (continuous) {
       const active = Math.max(0, Math.min(now,activeUntil)-Math.max(lastSample,activeFrom));
@@ -1189,7 +1251,7 @@
       const lines = modes.filter(name=>f.modes[name]).map(name=>{
         const m=f.modes[name];
         return (m.mute === (f.expected==='ad') ? '✓ ' : '× ')+modeLabel(name)+' · '+(m.mute?'mute':'play')+
-          ' · '+m.score+'/'+m.threshold+' · '+m.reason+(m.lock?' · lock '+m.lock+'s':'')+
+          ' · '+m.score+'/'+m.threshold+(name==='adaptiveSports'?' rolling updates':'')+' · '+m.reason+(m.lock?' · lock '+m.lock+'s':'')+
           (m.reason==='CONFIRMED_BREAK'?' · '+m.votes+'/2 return lines':'')+
           (m.bonus?' · fingerprint +'+m.bonus:'');
       });
@@ -1566,7 +1628,7 @@
       _passiveFlushTimer = null;
       if (!clearing && _passiveDirty) {
         kvSet(PASSIVE_LOG_KEY, State.passiveLog);
-        kvSet(PASSIVE_META_KEY, { sessionStart: State.passiveSessionStart, version: '5.4.1' });
+        kvSet(PASSIVE_META_KEY, { sessionStart: State.passiveSessionStart, version: '5.4.2' });
         _passiveDirty = false;
       }
     }, 10000);
@@ -1587,7 +1649,7 @@
       .filter(r => r.event === 'boundary')
       .map(r => ({ type: r.type, t: r.t, trigger: r.trigger }));
     const report = {
-      version: '5.4.1',
+      version: '5.4.2',
       format: 'passive_log',
       sessionStart: new Date(State.passiveSessionStart).toISOString(),
       savedAt: new Date().toISOString(),
@@ -1605,7 +1667,7 @@
     const pad = n => String(n).padStart(2, '0');
     const d = new Date(State.passiveSessionStart);
     const n = new Date();
-    const name = `yttp_passive_${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}-${pad(n.getHours())}${pad(n.getMinutes())}_v5.4.1.json`;
+    const name = `yttp_passive_${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}-${pad(n.getHours())}${pad(n.getMinutes())}_v5.4.2.json`;
     downloadText(name, JSON.stringify(report, null, 2));
     log('Passive log auto-saved:', name, `(${State.passiveLog.length} entries)`);
   }
@@ -2527,7 +2589,7 @@
     const flags = State.tuningFlags;
     const mutedCount = snaps.filter(s => s.autoMuted).length;
     const report = {
-      version: '5.4.1',
+      version: '5.4.2',
       reportType: 'tuning_session',
       sessionId: 'tuning-' + new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19),
       startTime: new Date(State.tuningStartMs).toISOString(),
@@ -2754,7 +2816,7 @@
 
     panel.innerHTML = _html(`
       <div style="display:flex;align-items:center;gap:8px;padding:10px 12px;border-bottom:1px solid #333;">
-        <div style="font-weight:600;font-size:14px;">YTTV Auto-Mute v5.4.1 — Settings</div>
+        <div style="font-weight:600;font-size:14px;">YTTV Auto-Mute v5.4.2 — Settings</div>
         <div style="margin-left:auto;display:flex;gap:8px;">
           <button id="yttp-save" style="${btnS}">Save & Apply</button>
           <button id="yttp-close" style="${btnS};background:#444">Close</button>
@@ -2907,7 +2969,7 @@
       State.passiveSessionStart = Date.now();
       State.passiveLog = [];
     }
-    passiveEvent('session_start', { version: '5.4.1', url: location.href });
+    passiveEvent('session_start', { version: '5.4.2', url: location.href });
     schedulePassiveFlush();
   }
   startPassiveSaveTimer();
@@ -2924,9 +2986,9 @@
     if (S.passiveLogging) {
       passiveEvent('session_end');
       kvSet(PASSIVE_LOG_KEY, State.passiveLog);
-      kvSet(PASSIVE_META_KEY, { sessionStart: State.passiveSessionStart, version: '5.4.1' });
+      kvSet(PASSIVE_META_KEY, { sessionStart: State.passiveSessionStart, version: '5.4.2' });
       passiveAutoSave();
     }
   });
-  log('Booted v5.4.1',{signals:SignalCollector.signals.length,phraseCategories:Object.keys(PhraseIndex.lists).length,confidenceThreshold:S.confidenceThreshold,hideCaptions:S.hideCaptions,confidenceMeter:S.showConfidenceMeter,hudSlider:S.showHudSlider});
+  log('Booted v5.4.2',{signals:SignalCollector.signals.length,phraseCategories:Object.keys(PhraseIndex.lists).length,confidenceThreshold:S.confidenceThreshold,hideCaptions:S.hideCaptions,confidenceMeter:S.showConfidenceMeter,hudSlider:S.showHudSlider});
 })();
