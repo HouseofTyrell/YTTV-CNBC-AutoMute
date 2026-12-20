@@ -876,7 +876,7 @@ test('Commentary Guard skips short caption-loss locks without changing productio
     p.gap(duration);
     assert.equal(p.video.muted,true);
     const snap=p.w.api.shadowFlag('',true,true);
-    assert.equal(Object.keys(snap.modes).length,12);
+    assert.equal(Object.keys(snap.modes).length,13);
     assert.equal(snap.modes.production.mute,true);
     assert.equal(snap.modes.commentaryGuard.mute,false);
     assert.equal(snap.modes.commentaryGuard.reason,'COMMENTARY_GAP');
@@ -1128,7 +1128,7 @@ test('Missed cutout scores the last muted frame after commentary returns without
   assert.equal(snap.modes.production.mute,true);
   assert.equal(snap.modes.commentaryGuard.reason,'COMMENTARY_GAP');
   assert.equal(snap.signals[0][0],'captionLoss');
-  assert.equal(Object.keys(snap.modes).length,12);
+  assert.equal(Object.keys(snap.modes).length,13);
   assert.ok(!JSON.stringify(entry).includes('private'));
   assert.deepEqual([p.video.muted,p.video.volume,p.s.adLockUntil,p.s.manualOverrideUntil,p.s.correctionMuteUntil,
     ...p.w.api.predictions,...p.w.api.library.keys()],before);
@@ -1393,6 +1393,129 @@ test('TNT ad corrections survive UI saves and native controls still take priorit
   assert.equal(p.video.muted,false);
   p.advance('and we are back');
   assert.equal(p.ui.cutoutBtn.disabled,true);
+});
+
+test('Ad Evidence bridges commercial dialogue on TNT without changing Conservative or creating player cutouts',async t=>{
+  const p=cutoutPlayer(t,{captionWindowSize:1});
+  p.advance('the Verizon network');
+  assert.equal(p.w.api.predictions[12],false);
+  p.advance('details at example.com');
+  assert.equal(p.w.api.predictions[12],true);
+  assert.equal(p.video.muted,false);
+  await p.w.api.syncShadow();
+  for(const line of ['>> hello again','>> that was great','>> sounds good']){
+    p.advance(line);
+    assert.equal(p.video.muted,false);
+    assert.equal(p.w.api.predictions[12],true);
+  }
+  p.ui.softFlagBtn.click();
+  const f=p.saved.yttp_feedback_log.at(-1).snapshot;
+  assert.equal(f.liveMode,'conservative');
+  assert.equal(f.modes.production.mute,false);
+  assert.equal(f.modes.production.threshold,70);
+  assert.equal(f.modes.production.reason,'PROGRAM_QUORUM_MET');
+  assert.equal(f.modes.adEvidence.reason,'AD_PAIR');
+  assert.equal(f.modes.adEvidence.lock,9);
+  assert.equal(p.w.api.totals.adEvidenceCorrect,1);
+  assert.equal(p.w.api.totals.productionCorrect,0);
+  p.advance('third and 7 from the forty');
+  assert.equal(p.w.api.predictions[12],false);
+  assert.equal(p.ui.cutoutBtn.disabled,true);
+  const summaries=await p.summaries();
+  const sum=k=>summaries.reduce((n,r)=>n+r.metrics[k],0);
+  assert.equal(sum('evidenceStarts'),1);
+  assert.equal(sum('evidenceShort'),0);
+  assert.equal(sum('adEvidenceDiff'),4000);
+  assert.equal(sum('adEvidenceActiveDiff'),4000);
+  assert.equal(sum('cutoutOffers'),0);
+  assert.equal(sum('productionChanges'),0);
+  assert.ok(!JSON.stringify(p.saved.yttv_outbox_1).includes('example.com'));
+});
+
+test('Ad Evidence ignores commentary cues, isolated sponsors, stale pairs and repeated polling',t=>{
+  const p=cutoutPlayer(t,{captionWindowSize:1});
+  p.cc.style.bottom='10px';
+  for(const line of ['>> hello','>> get on the field','>> a quick pass','>> the Verizon replay',
+                     '>> the Verizon replay continues','>> another speaker','>> call the play','>> hello again']){
+    p.advance(line);
+    assert.equal(p.w.api.predictions[12],false,line);
+  }
+  p.cc.style.bottom='';
+  for(let i=0;i<10;i++)p.advance('ordinary words');
+  p.advance('private.example.com');
+  p.advance('private.example.com stats');
+  assert.equal(p.w.api.predictions[12],false);
+  assert.equal(p.w.api.totals.evidenceStarts,0);
+  p.advance('Verizon');
+  assert.equal(p.w.api.predictions[12],true);
+  for(let i=1;i<=12;i++){
+    p.advance('Verizon image '+i);
+    assert.equal(p.w.api.predictions[12],i<12);
+  }
+  assert.equal(p.w.api.totals.evidenceStarts,1);
+  assert.equal(p.w.api.totals.adEvidenceDiff,12000);
+});
+
+test('Ad Evidence requires independent cues even when a brand appears inside a URL or offer',t=>{
+  for(const caption of ['verizon.com','benefits card']){
+    const p=cutoutPlayer(t,{captionWindowSize:1});
+    p.advance(caption);
+    assert.equal(p.w.api.predictions[12],false,caption);
+    assert.equal(p.w.api.totals.evidenceStarts,0);
+  }
+});
+
+test('Ad Evidence distinguishes an earlier fingerprint from feedback on the current frame',t=>{
+  const p=cutoutPlayer(t,{captionWindowSize:1});
+  p.advance(recurring);
+  p.ui.softFlagBtn.click();
+  assert.equal(p.saved.yttp_feedback_log[0].snapshot.modes.adEvidence.mute,false);
+  p.advance('ordinary comments');
+  p.advance(recurring);
+  const snap=p.w.api.shadowFlag(recurring,false,true);
+  assert.equal(snap.modes.adEvidence.reason,'AD_REPEAT');
+  assert.equal(snap.modes.adEvidence.lock,12);
+  assert.equal(p.video.muted,false);
+  p.advance('welcome back to the game');
+  assert.equal(p.w.api.predictions[12],false);
+  assert.equal(p.w.api.totals.evidenceShort,1);
+});
+
+test('Ad Evidence carries a hard ad phrase through speaker changes and clears on specific play by play',t=>{
+  const p=cutoutPlayer(t,{captionWindowSize:1,volumeRampMs:0});
+  p.advance('terms apply');
+  assert.equal(p.video.muted,true);
+  p.advance('>> what an incredible moment');
+  p.advance('>> here is another idea');
+  assert.equal(p.video.muted,false);
+  const snap=p.w.api.shadowFlag('',false,true);
+  assert.equal(snap.modes.adEvidence.reason,'AD_TERMS');
+  assert.equal(snap.modes.adEvidence.lock,10);
+  p.advance('shot clock is down to five');
+  assert.equal(p.w.api.predictions[12],false);
+  assert.equal(p.w.api.totals.evidenceShort,1);
+});
+
+test('Ad Evidence never carries old cues across program feedback or playback interruptions',t=>{
+  for(const action of ['seek','pause','replacement','gap','channel','route','show','program']){
+    const p=cutoutPlayer(t,{captionWindowSize:1});
+    p.advance('Verizon');
+    p.advance('example.com');
+    assert.equal(p.w.api.predictions[12],true);
+    if(action==='seek')p.video.dispatchEvent(new p.w.Event('seeking'));
+    if(action==='pause'){
+      Object.defineProperty(p.video,'paused',{value:true,configurable:true});
+      p.advance();
+      delete p.video.paused;
+    }
+    if(action==='replacement')p.replace();
+    if(action==='channel')p.container.dataset.networkName='ABC';
+    if(action==='route')p.w.history.pushState({},'', '/watch/another');
+    if(action==='show')p.w.api.shadowFlag('',true,true);
+    p.advance(action==='program'?'and we are back':'>> next speaker',action==='gap'?3000:1000);
+    assert.equal(p.w.api.predictions[12],false,action);
+    assert.equal(p.w.api.totals.cutoutOffers,0,action);
+  }
 });
 
 function unlockedMute(t) {

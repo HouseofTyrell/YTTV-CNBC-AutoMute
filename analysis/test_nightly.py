@@ -429,6 +429,63 @@ class Nightly(unittest.TestCase):
         self.assertIn('Break Hold 15s | 15.0 | 15.0 | 0.0 | 0 | 1/1 |',second)
         self.assertNotIn('v5.4.3 comparison',report)
 
+    def test_ad_evidence_comparison_requires_same_version_and_live_mode(self):
+        fields=nightly.FIELDS+nightly.STATUS_FIELDS+nightly.ACTIVITY_FIELDS+nightly.HOLD_FIELDS+nightly.FIELDS551
+        def packet(metrics,channel,uid):
+            iv=os.urandom(12)
+            msg=dict(id=uid*32,stamp=self.stamp,channel=channel,metrics=metrics)
+            return iv+AESGCM(self.key).encrypt(iv,json.dumps(msg).encode(),b'yttv-1')
+        m=dict.fromkeys(fields,0)
+        m.update(tntLive=1,watched=60000,activeMs=20000,cutoutSkips=[],flags=1,softFlags=1,
+                 adEvidenceMuted=4000,adEvidenceDiff=4000,adEvidenceChanges=2,adEvidenceCorrect=1,
+                 adEvidenceActiveDiff=1000,adEvidenceActiveMuted=1000,evidenceStarts=1)
+        for bad in [dict(adEvidenceDiff=1000),dict(adEvidenceActiveDiff=0),dict(evidenceShort=True),
+                    dict(evidenceStarts=-1),dict(adEvidenceCorrect=2)]:
+            with self.subTest(bad=bad),self.assertRaises(ValueError):
+                nightly.accept(packet(m|bad,'TNT','a'))
+        nightly.accept(packet(m,'TNT','a'))
+        older={k:v for k,v in m.items() if k not in nightly.EVIDENCE_FIELDS}
+        nightly.accept(packet(older,'TNT','b'))
+        nightly.accept(packet(m|dict(tntLive=0,watched=120000),'CNBC','c'))
+        with sqlite3.connect(nightly.ROOT/'stats.sqlite') as db:
+            rows=[json.loads(raw) for raw, in db.execute('SELECT metrics FROM batches')]
+        report='\n'.join(nightly.summarize(rows,[]))
+        self.assertIn('Playback 4.0 min',report)
+        self.assertIn('v5.5.1 · Break Hold 15s live comparison',report)
+        current=report.split('## v5.5.1 · TNT Conservative live comparison')[1]
+        self.assertIn('Same uploads only · 1.0 min',current)
+        self.assertIn('Production (TNT Conservative)',current)
+        self.assertIn('Ad Evidence | 4.0 | 4.0 | 1.0 | 2 | 1/1',current)
+        self.assertIn('Ad Evidence predicted 4.0s',current)
+
+    def test_ad_evidence_snapshots_only_add_mute_with_valid_evidence(self):
+        f=self.example_flag()
+        f.update(liveMode='conservative',hold=False,player=0,override='auto')
+        for name in nightly.MODES551:
+            f['modes'].setdefault(name,dict(f['modes']['production']))
+        f['modes']['adaptiveSports'].update(reason='SPORTS_TRACKING',threshold=12,score=25)
+        row=f['modes']['adEvidence']
+        nightly.validate_snapshot(f,self.stamp,'TNT')
+        for reason in nightly.EVIDENCE_REASONS:
+            row.update(reason=reason,mute=True,lock=12)
+            nightly.validate_snapshot(f,self.stamp,'TNT')
+            self.assertIn(nightly.EVIDENCE_REASONS[reason],' '.join(nightly.flag_lines(f)))
+        for bad in [dict(lock=0),dict(lock=13),dict(mute=False),dict(score=65),dict(votes=1),dict(reason='AD_LOCK')]:
+            with patch.dict(row,bad),self.assertRaises(ValueError):
+                nightly.validate_snapshot(f,self.stamp,'TNT')
+        with patch.dict(f['modes']['aggressive'],row),self.assertRaises(ValueError):
+            nightly.validate_snapshot(f,self.stamp,'TNT')
+        f.update(kind='cutout',expected='show',player=1,endedAt=f['at']-100,
+                 durationMs=2000,mutedMs=dict.fromkeys(nightly.MODES551,0))
+        f['mutedMs']['adaptive']=2000
+        for name in ('production','conservative','adEvidence'):
+            f['modes'][name].update(mute=True,reason='AD_LOCK',threshold=70,lock=4)
+            f['mutedMs'][name]=2000
+        nightly.validate_snapshot(f,self.stamp,'TNT')
+        f['mutedMs']['adEvidence']=1500
+        with self.assertRaises(ValueError):
+            nightly.validate_snapshot(f,self.stamp,'TNT')
+
     def test_tnt_snapshot_preserves_live_decision_and_break_hold_comparison(self):
         f=self.example_flag()
         f.update(liveMode='conservative',hold=False,player=0,override='auto')

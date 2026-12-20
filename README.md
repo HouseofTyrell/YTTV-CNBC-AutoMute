@@ -8,15 +8,29 @@
 
 A Tampermonkey/Greasemonkey userscript that automatically mutes advertisements on YouTube TV using signal-aggregation confidence scoring.
 
-## Live detection (v5.5.0)
+## Live detection (v5.5.1)
 
 TNT now uses **Conservative** by default. It adds five points to the saved threshold (65 becomes 70, capped at 100) and skips the extra 15-second wait. This can reduce interruptions during commentary and let more ads through. The player ad marker, ad locks, corrections and manual speaker hold still work. CNBC, all other channels and Unknown continue to use **Break Hold 15s**. The channel selected for this watch also controls this choice.
 
 To switch back, clear **Settings → General → Use Conservative on TNT** and save. Keep the usual base threshold. The live detector works with or without shadow testing. **Tuning → Shadow results and overnight reports** shows the identified channel, live mode and effective threshold.
 
-Update the collector before installing v5.5.0. With shadows enabled, Production records the live decision, and both Conservative and Break Hold 15s have their own rows. The live mode will match one of these rows. Each encrypted summary identifies TNT Conservative with `tntLive`. Each new flag identifies its detector with `liveMode`. Reports separate the two live modes, including when the switch changes during playback. Existing pairing and older reports remain compatible.
+Update the collector before installing v5.5.1. With shadows enabled, Production records the live decision, and both Conservative and Break Hold 15s have their own rows. The live mode will match one of these rows. Each encrypted summary identifies TNT Conservative with `tntLive`. Each new flag identifies its detector with `liveMode`. Reports separate the two live modes, including when the switch changes during playback. Existing pairing and older reports remain compatible.
 
 ## Shadow testing and overnight reports
+
+**Ad Evidence (v5.5.1)** runs only in shadow. It follows the live mode on each channel and can predict extra mute time for up to 12 seconds after new commercial evidence. The player audio and Missed cutout button always follow the live decision. A speaker change, a caption gap, low captions or a sponsor name alone cannot start the extra mute.
+
+In **Tuning → Recent flags**, check the Ad Evidence row for the reason and remaining time. Its score and threshold come from the live detector. The shadow makes a separate decision when it finds one of these cues.
+
+| Reason | Evidence |
+|---|---|
+| AD_REPEAT | A match against previously learned commercial fingerprints |
+| AD_TERMS | A strong commercial phrase such as “terms apply” |
+| AD_PAIR | Two different cue types within eight seconds from brand, call to action, offer and contact details. At least one must be an offer or contact details. |
+
+The shadow checks fresh captions. Repeated polling and unchanged cues in a growing caption cannot renew the timer. Specific play-by-play phrases, recognized program or return cues, show corrections and interruptions clear the extra prediction. Dialogue alone does not cancel it.
+
+Keep flagging audible ads with **Mute ad** or **Flag only**. The snapshot records the prediction before feedback. In the v5.5.1 comparison, disagreement for Ad Evidence means extra predicted mute time. The report also counts extra intervals that start and those that finish within three seconds, including early returns the shadow would have delayed. These counts help assess the risk of commentary cutouts. They cannot establish whether the extra time contained ads. Earlier clients have separate comparisons.
 
 **Settings → Tuning → Shadow results and overnight reports** shows the session totals. Local shadow testing is enabled by default. The first three candidates reuse the production signals and score, then track their own lock, votes and decisions. Aggressive lowers the threshold by five points, conservative raises it by five, and adaptive adds 20 points on a repeat fingerprint. Only production controls audio. No settings are promoted automatically.
 
