@@ -8,9 +8,21 @@
 
 A Tampermonkey/Greasemonkey userscript that automatically mutes advertisements on YouTube TV using signal-aggregation confidence scoring.
 
-## Offline backtesting (v5.7.0)
+## Guarded playback (v5.8.0)
 
-Install the new userscript and refresh YouTube TV. On an already paired browser with shadow mode enabled, **Settings → Tuning → Send numeric signals and timing for offline backtesting when paired** defaults on. The Tuning summary shows when recording is active. Turning this setting off and saving discards unsent traces. The v5.6.0 audio logic, comparison rows, saved threshold and pairing stay the same.
+**Guarded** now runs by default on identified CNBC and TNT watches. On TNT it respects the existing Conservative and Break Start switches. Other channels and unidentified watches keep Break Hold 15s. Manual mute, start muted and native audio overrides still take priority.
+
+- Leave the saved threshold in place. Guarded uses the Conservative threshold, five points above your setting, capped at 100.
+- The player’s direct ad indicators and recognized repeat openings can mute immediately. Explicit ad phrases and break cues bypass the new wait. Other score-based starts need 500 ms of sustained evidence. A short testimonial with only caption position, gap and text formatting cues cannot start a mute by itself.
+- On TNT only, if caption loss is the sole signal at the start of a possible mute and the last 40 seconds include at least 12 rolling caption updates, Guarded waits up to 10 seconds from the first qualifying score. A direct marker still mutes immediately. Ads with no clue other than missing captions can be missed.
+- In addition to ordinary program returns, after 15 seconds of an ad lock and three seconds clear of sales or player cues, the detector can release on two distinct play-by-play cues within 10 seconds or two consecutive conversational speaker lines within eight seconds with rolling captions. It skips the extra 15-second hold after a return.
+- For rollback, clear **Settings → General → Guard against short mutes on CNBC and TNT** and save. You keep your pairing and threshold. This restores Break Hold 15s on CNBC and your previous TNT configuration.
+
+The tuning summary shows **Live · Guarded** when active. Compare the **Production** row against **Break Start** on TNT and **Break Hold 15s** on CNBC. Those previous decisions keep running in shadow on the same samples. Guarded runs with shadow testing off too.
+
+## Offline backtesting
+
+Install the new userscript and refresh YouTube TV. On an already paired browser with shadow mode enabled, **Settings → Tuning → Send numeric signals and timing for offline backtesting when paired** defaults on. The Tuning summary shows when recording is active. Turning this setting off and saving discards unsent traces. Updating preserves the pairing and saved threshold.
 
 Every detector check records its timing, weighted signal IDs, caption availability and gap, play-by-play and player indicators, rolling caption count, effective score and threshold, lock and votes, reason code, predictions, tuning state and audio override flags. The browser records passive and manually muted playback too. It sends no caption text, fingerprint hashes, titles, URLs, audio or video in the trace. Like existing reports, recordings identify the canonical channel and the paired server groups them by device. A random session ID and sequence join adjacent packets. A pause, seek, channel or player change, missing packet or gap over 2.5 seconds breaks continuity.
 
@@ -30,6 +42,18 @@ Each device and channel gets all 14 recorded mode predictions and 64 experimenta
 
 These simulations recombine observed numeric weights. They cannot recover new words, rerun arbitrary caption rules, or completely remove the effects of earlier corrections on the original signal weights. The simulated score starts at 50 and omits the correction signal and browser lock floor. It is distinct from the saved live threshold. The report gives ad and show matches equal weight when ranking, excludes missing, conflicting and forced-override labels, and leaves passive time unscored. When both periods contain at least two examples of each class, later flags are reserved for evaluation with a two-minute gap. Sparse results are exploratory. Changes are never applied automatically.
 
+### Viewer experience
+
+The report lists interruptions in order of priority, with local timestamps. Each mode gets separate percentages for the linked flags, show flags kept audible, ads caught at the flag and complete player markers muted within two seconds. The last percentage includes mutes already in progress. These samples cannot establish satisfaction or estimate the accuracy of an entire broadcast.
+
+| Priority | What to review |
+|---|---|
+| High | Unmute show, Mute ad, a reported cutout or wrong decision, missed marker, or a delay or reopening over five seconds |
+| Medium | More than two and up to five seconds to mute, or a reopening lasting up to five seconds |
+| Minor | A positive delay of up to two seconds before muting |
+
+With replay enabled, a trusted native player control restoring audio that the script muted sends one numeric flag on the next sample. It gets high priority for review. The content remains unlabeled unless you explicitly flag it. Ordinary volume changes, passive mute holds and automatic player resets do not supply show labels. The report calls out slow releases separately because the end of a player marker can precede the real program return.
+
 ### Commercial timing and show interruptions
 
 The command and combined nightly report measure **detector decisions**. Predictions are available even when you hold the player muted. They cannot measure speaker volume or the delay between a decision and actual audio playback.
@@ -45,13 +69,13 @@ The command and combined nightly report measure **detector decisions**. Predicti
 
 Times show median and maximum over observed outcomes. Missing evidence appears as a dash. Partial markers at stream boundaries are excluded. A player marker can cover just part of an ad and is itself an input to some detectors. The marker ending does not confirm the program has returned. Check the separate flag table for missed unmarked ads, and avoid interpreting high marker coverage as overall accuracy. Duplicate timestamps contribute no extra time. Neither a missing packet nor a session or channel change can extend an interval.
 
-## Live detection (v5.6.0 and v5.7.0)
+## TNT controls and earlier playback settings
 
-TNT uses **Break Start** on top of **Conservative** by default. Conservative adds five points to the saved threshold (65 becomes 70, capped at 100) and skips the extra 15-second wait. Leave your usual threshold in place. CNBC, other channels and unidentified watches still use **Break Hold 15s**. Manual mute and audio overrides take priority.
+With Guarded off, TNT uses **Break Start** on top of **Conservative** by default. Conservative adds five points to the saved threshold (65 becomes 70, capped at 100) and skips the extra 15-second wait.
 
 If you are watching TNT and the tuning controls show **Use TNT**, click it to identify the current watch. **Unpin TNT** restores automatic detection. The selection also clears on a new watch or reload. When Break Start is enabled, the same player on the same watch can retain its last confirmed TNT label through up to ten minutes of missing metadata. A conflicting channel, a different watch or a new player container ends the fallback.
 
-To return to Conservative alone, clear **Settings → General → Add Break Start to Conservative on TNT** and save. Clearing **Use Conservative on TNT** disables both TNT features and restores Break Hold 15s. The live detector works without the server. **Tuning → Shadow results and overnight reports** shows the identified channel, live mode and effective threshold.
+To return to Conservative alone, clear **Settings → General → Add Break Start to Conservative on TNT** and save. Clearing **Use Conservative on TNT** disables all TNT features and restores Break Hold 15s. The live detector works without the server. **Tuning → Shadow results and overnight reports** shows the identified channel, live mode and effective threshold.
 
 ### How Break Start works
 
@@ -60,7 +84,7 @@ To return to Conservative alone, clear **Settings → General → Add Break Star
 - A repeat requires three distinct six-word fragments from one prior flag in the same order within four seconds, on the same channel, at least two minutes later. A match can add up to 12 seconds of mute time. Specific program cues can end it earlier. Conservative continues independently. A new ad without a player cue or matching captions can still get through.
 - Up to 128 openings are kept locally for matching for 30 days. **Forget fingerprints** clears them. A show correction or a **Missed cutout** report can retire an incorrect match. Captions and fingerprints stay on the device.
 
-Update the collector before installing v5.6.0. Pairing stays in place. With shadow testing enabled, encrypted summaries distinguish the TNT base detector (`tntLive`) and Break Start playback (`startLive`). Flags record `liveMode` and predictions before feedback. Reports compare the same uploads and show extra starts from player indicators and repeats, extra mute time, and intervals ending within three seconds. When Break Start is live, compare it with Conservative. Elsewhere Break Start runs in shadow. Predictions alone cannot establish how many ads were caught.
+Update the collector before installing v5.8.0. Guarded summaries carry `guardedLive` and flags record `liveMode`. Guarded traces use protocol version 2 and the production bit. Earlier modes keep the version 1 layout. The comparison report separates Guarded sessions by device and channel so that earlier production behavior stays out of the Guarded results. Break Start's extra time refers to its own baseline, Conservative on TNT with the default settings and Break Hold 15s on CNBC. Player markers can miss unmarked ads and cannot confirm an accurate program return.
 
 ## Shadow testing and overnight reports
 

@@ -42,6 +42,77 @@ class Nightly(unittest.TestCase):
                     rows=[[0,17,60,65,0,0,0,5,17,0,14,10],
                           [1100,17,60,65,0,0,0,6,17,0,14,10]])
 
+    def test_guarded_traces_do_not_mix_with_earlier_production(self):
+        old=self.trace()
+        nightly.accept(self.replay_packet(old))
+        new=self.trace() | dict(v=2,sid='f'*16)
+        for r in new['rows']:
+            r[1] |= 3<<14
+            r[9] = 1  # Only production mutes.
+        for bad,ch in [(new,'ABC'),(new|dict(v=1),'TNT'),(old|dict(v=2),'TNT')]:
+            with self.assertRaises(ValueError):
+                nightly.accept(self.replay_packet(bad,'2',ch))
+        nightly.accept(self.replay_packet(new,'2'))
+        with sqlite3.connect(nightly.ROOT/'stats.sqlite') as db:
+            for v,muted in [(1,0),(2,1100)]:
+                runs,stats=nightly.replay.compare(db,'unassigned','TNT',0,self.stamp*1000+999,version=v)
+                self.assertEqual(stats['samples'],2)
+                self.assertEqual(runs[0].muted_ms,muted)
+            text='\n'.join(nightly.replay.report(db,0,self.stamp*1000+999,{}))
+            self.assertIn('TNT · Guarded live',text)
+            self.assertEqual(text.count('#### Commercial timing'),2)
+
+    def test_guarded_snapshots_and_telemetry_allow_independent_baselines(self):
+        f=self.example_flag()
+        f.update(liveMode='guarded',hold=False,player=0,override='auto')
+        for name in nightly.MODES56:
+            f['modes'].setdefault(name,dict(f['modes']['production']))
+        f['modes']['adaptiveSports'].update(reason='SPORTS_TRACKING',threshold=12,score=25)
+        for name in ('production','adEvidence','confirmedBreak'):
+            f['modes'][name].update(mute=True,reason='START_PLAYER')
+        for ch in ('CNBC','TNT'):
+            nightly.validate_snapshot(f,self.stamp,ch)
+        with self.assertRaises(ValueError):
+            nightly.validate_snapshot(f,self.stamp,'ABC')
+        with patch.dict(f['modes']['production'],lock=3),self.assertRaises(ValueError):
+            nightly.validate_snapshot(f,self.stamp,'CNBC')
+        self.assertIn('Production (Guarded)',' '.join(nightly.flag_lines(f)))
+        fields=nightly.FIELDS+nightly.STATUS_FIELDS+nightly.ACTIVITY_FIELDS+nightly.HOLD_FIELDS+nightly.FIELDS56
+        metrics=dict.fromkeys(fields,0)
+        metrics.update(guardedLive=1,watched=60000,cutoutSkips=[],hold15Muted=2000,hold15Diff=2000,
+                       hold30Muted=2000,hold30Diff=2000,breakStartMuted=2000,breakStartDiff=2000)
+        def submit(m,ch='CNBC',uid='a'):
+            iv=os.urandom(12)
+            msg=dict(id=uid*32,stamp=self.stamp,channel=ch,metrics=m)
+            nightly.accept(iv+AESGCM(self.key).encrypt(iv,json.dumps(msg).encode(),b'yttv-1'))
+        for bad in [dict(tntLive=1),dict(startLive=1),dict(guardedLive=0),dict(hold15Diff=0),
+                    dict(breakStartMuted=0),dict(productionDiff=2)]:
+            with self.assertRaises(ValueError):
+                submit(metrics|bad)
+        submit(metrics)
+        submit(metrics|dict(tntLive=1),'TNT','b')
+        with sqlite3.connect(nightly.ROOT/'stats.sqlite') as db:
+            batches=[json.loads(r) for r, in db.execute('SELECT metrics FROM batches')]
+        out='\n'.join(nightly.summarize(batches,[]))
+        self.assertIn('v5.8 · CNBC Guarded live',out)
+        self.assertIn('v5.8 · TNT Guarded live',out)
+
+    def test_native_unmute_is_high_priority_but_never_a_label(self):
+        trace=self.trace()
+        row=trace['rows'][1]
+        row[1]|=1<<17
+        with self.assertRaises(ValueError):
+            nightly.accept(self.replay_packet(trace))
+        row[1]|=1<<10
+        nightly.accept(self.replay_packet(trace))
+        with sqlite3.connect(nightly.ROOT/'stats.sqlite') as db:
+            runs,stats=nightly.replay.compare(db,'unassigned','TNT',0,self.stamp*1000+999)
+            self.assertFalse(runs[0].labels)
+            text='\n'.join(nightly.replay.viewer_review(runs,stats))
+            self.assertIn('| High |',text)
+            self.assertIn('Native unmute',text)
+            self.assertIn('| Recorded live detector | — | — | — |',text)
+
     def test_strict_replay_packets_and_duplicate_delivery(self):
         t=self.trace()
         for bad in [dict(v=2),dict(sid='private caption'),dict(seq=-1),dict(start=0),dict(rows=[]),
@@ -879,6 +950,27 @@ class TimingTests(unittest.TestCase):
                        [(400,0,1,True),(410,0,0)])
         self.assertEqual((m.entries,m.covered_ms,m.releases),([30],30,[40]))
         self.assertEqual((m.false_count,m.false_lengths),(3,[70]))
+
+    def test_viewer_review_priorities_and_percentages(self):
+        run=nightly.replay.Run()
+        run.labels=[(0,False,True),(5,True,False)]
+        events=[(0,0,0)]
+        # Fully observed entries include an instant start and one entirely missed ad.
+        for i,delay in enumerate([0,1000,2000,2001,5000,5001,None]):
+            at=i*10000+100
+            events.append((at,1,delay==0))
+            if delay:
+                events.append((at+delay,1,1))
+            events.append((at+8000,0,0))
+        run.timing=self.measure(events)
+        stats={'interventions':[(0,90000,'Viewer had to unmute the show')]}
+        text='\n'.join(nightly.replay.viewer_review([run],stats))
+        self.assertIn('50.0% (1/2) | 100.0% (1/1) | 0.0% (0/1) | 42.9% (3/7) | 2 | 2 | 1 | 1 |',text)
+        self.assertEqual(text.count('| High |'),3)
+        self.assertEqual(text.count('| Medium |'),2)
+        self.assertEqual(text.count('| Minor |'),2)
+        self.assertLess(text.index('had to unmute'),text.index('delayed 1.000s'))
+        self.assertIn('Missed entire marked ad',text)
 
     def test_passive_mutes_are_not_false_mutes(self):
         m=self.measure([(10,0,0),(20,0,1),(80,0,0)])

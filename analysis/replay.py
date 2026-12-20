@@ -1,4 +1,4 @@
-"""Version 1 numeric decision traces. No captions or raw media are accepted."""
+"""Versioned numeric decision traces. No captions or raw media are accepted."""
 from collections import defaultdict
 from itertools import product
 from statistics import median
@@ -9,8 +9,10 @@ import re
 SIGNALS = 'domAdShowing hardPhrase breakCue brandDetected adContext ctaDetected offerDetected urlOrPhone textFeatures caseShift imperativeVoice shortPunchyLines captionLoss captionGapReturn captionBottomed testimonialAd programAllow returnFromBreak anchorName guestIntro segmentName speakerMarker conversational correction mildGate'.split()
 REASONS = 'START_PLAYER START_REPEAT corroborated CC_EXTENSION HOLD_WAIT HOLD_CONFIRMED HOLD_TIMEOUT PLAYER_AD AD_LOCK CC_UNAVAILABLE returnFromBreak programAllow correction anchorOrSpeaker CONFIDENCE_HIGH PROGRAM_QUORUM_MET CHECKING_RETURN CHECKING_AD LOW_CONFIDENCE'.split()
 # Flags, in bit order, followed by the prediction mask in the userscript's modes order.
+# Bits 14–15 are a single selector. Version 1 uses 0 (Hold), 1 (Break
+# Start) or 2 (Conservative). Version 2 reserves 3 for Guarded live.
 BITS = ('fresh newLine unavailable mild captions bottom playByPlay fingerprint manual paused '
-        'unmuteOverride muteOverride active requestedMute startLive conservativeLive playerMarker').split()
+        'unmuteOverride muteOverride active requestedMute startLive conservativeLive playerMarker nativeUnmute').split()
 MODES = ('production aggressive conservative adaptive breakHold legacy516 legacy520 hold30 '
          'confirmedBreak adaptiveSports commentaryGuard hold15 adEvidence breakStart').split()
 MAX_GAP = 2500
@@ -34,12 +36,12 @@ def accept(db, source, channel, stamp, packet):
     if type(packet) is not dict or set(packet) != {'v','sid','seq','start','rows'}:
         raise ValueError()
     sid,seq,start,rows = (packet[k] for k in ('sid','seq','start','rows'))
-    if (type(packet['v']) is not int or packet['v']!=1 or not valid_ref([sid,seq,0]) or
+    if (type(packet['v']) is not int or packet['v'] not in (1,2) or not valid_ref([sid,seq,0]) or
             type(start) is not int or type(rows) is not list or not 1<=len(rows)<=128):
         raise ValueError()
     # Offset, flags, score, live threshold, caption gap, lock, votes, rolling
     # caption count, production reason, predictions, then (signal ID, weight).
-    limits=(60000,131071,100,100,60000,120,6,41,len(REASONS)-1,(1<<len(MODES))-1)
+    limits=(60000,(1<<len(BITS))-1,100,100,60000,120,6,41,len(REASONS)-1,(1<<len(MODES))-1)
     prev=0
     for i,row in enumerate(rows):
         if (type(row) is not list or not 10<=len(row)<=10+2*len(SIGNALS) or len(row)%2 or
@@ -49,10 +51,15 @@ def accept(db, source, channel, stamp, packet):
             raise ValueError()
         ids=row[10::2]
         live=(row[1]>>14)&3
-        live_index=(11,13,2)[live] if live<3 else None
-        if (live_index is None or (live and channel!='TNT') or
-                row[9]&1 != (row[9]>>live_index)&1 or
-                len(ids)!=len(set(ids)) or any(not 0<=n<len(SIGNALS) for n in ids) or
+        if row[1] & (1<<17):
+            if not row[1] & (1<<10) or row[1] & ((1<<8)|(1<<9)|(1<<13)):
+                raise ValueError()
+        if packet['v']==2:
+            if live!=3 or channel not in ('CNBC','TNT'):
+                raise ValueError()
+        elif live==3 or (live and channel!='TNT') or row[9]&1 != (row[9]>>(11,13,2)[live])&1:
+            raise ValueError()
+        if (len(ids)!=len(set(ids)) or any(not 0<=n<len(SIGNALS) for n in ids) or
                 any(not -100<=w<=10000 for w in row[11::2])):
             raise ValueError()
         prev=row[0]
@@ -60,7 +67,7 @@ def accept(db, source, channel, stamp, packet):
     if end//1000!=stamp:
         raise ValueError()
     db.execute('INSERT OR IGNORE INTO traces VALUES(?,?,?,?,?,?,?,?)',
-               (source,channel,sid,seq,start,end,1,json.dumps(rows,separators=(',',':'))))
+               (source,channel,sid,seq,start,end,packet['v'],json.dumps(rows,separators=(',',':'))))
 
 
 # Offline hypotheses use observed signal weights, never recorded mute decisions,
@@ -98,6 +105,7 @@ class Timing:
         self.spans = self.partial = self.ad_ms = self.covered_ms = 0
         self.already = self.interrupted = self.reopens = self.leak_ms = 0
         self.entries, self.releases, self.censored = [], [], []
+        self.incidents = []
         self.false_count = 0
         self.false_lengths = []
         self._clear()
@@ -141,6 +149,9 @@ class Timing:
                 self.spans += 1
                 self.ad_ms += at - self.start
                 self.covered_ms += self.covered
+                if self.first!=self.start or self.leak:
+                    delay=None if self.first is None else self.first-self.start
+                    self.incidents.append((self.start,delay,self.leak))
                 if self.first is not None:
                     self.entries.append(self.first - self.start)
                     self.already += self.pre_muted
@@ -240,13 +251,27 @@ class Run:
         return counts
 
 
-def compare(db,source,channel,lo,hi,*,include_modes=False):
+def compare(db,source,channel,lo,hi,*,include_modes=False,version=None):
     # Index explicit labels by the exact pre-feedback frame. Late cutout clicks
     # reference the earlier muted sample, including across packet boundaries.
     labels=defaultdict(list)
+    interventions=[]
     for raw, in db.execute('SELECT payload FROM snapshots WHERE source=? AND channel=? AND stamp BETWEEN ? AND ?',
                            (source,channel,lo//1000,hi//1000+64)):
         f=json.loads(raw)
+        if version is not None and (f.get('liveMode')=='guarded') != (version==2):
+            continue
+        # Keep reports of real interventions even if their trace was lost.
+        # They are never used in detector accuracy unless the exact frame links.
+        event_at=f.get('endedAt',f['at'])
+        if 'frame' in f and lo<=event_at<hi and f['override']=='auto' and not f.get('hold'):
+            if f['kind']=='cutout':
+                detail=f"Show cutout reported ({f['durationMs']/1000:.3f}s)"
+            elif f['expected']=='show':
+                detail='Viewer had to unmute the show' if f['kind']=='correction' else 'Show muted · flagged'
+            else:
+                detail='Viewer had to mute an ad' if f['kind']=='correction' else 'Ad playing · flagged'
+            interventions.append((0,event_at,detail))
         if 'frame' not in f or f['age']<0 or f['override'] not in ('auto','manual'):
             continue
         at=f.get('endedAt',f['at'])-f['age']
@@ -259,8 +284,9 @@ def compare(db,source,channel,lo,hi,*,include_modes=False):
     first_at=last_at=None
     samples=span=segments=manual=active=0
     for sid,seq,start,raw in db.execute(
-            'SELECT sid,seq,start,frames FROM traces WHERE source=? AND channel=? AND end>=? AND start<? ORDER BY sid,seq',
-            (source,channel,lo,hi)):
+            'SELECT sid,seq,start,frames FROM traces WHERE source=? AND channel=? AND end>=? AND start<? '
+            'AND (? IS NULL OR version=?) ORDER BY sid,seq',
+            (source,channel,lo,hi,version,version)):
         for i,row in enumerate(json.loads(raw)):
             at=start+row[0]
             if not lo<=at<hi:
@@ -270,6 +296,8 @@ def compare(db,source,channel,lo,hi,*,include_modes=False):
             if last_at is None or at>last_at:
                 last_at=at
             live=bool(row[9]&1)
+            if row[1] & (1<<17):
+                interventions.append((0,at,'Native unmute during an automatic mute · verify content'))
             dt=at-last[2] if last else 0
             if not last or last[:2]!=(sid,seq if i else seq-1) or not 0<=dt<=MAX_GAP:
                 segments+=1
@@ -307,7 +335,7 @@ def compare(db,source,channel,lo,hi,*,include_modes=False):
         for r in runs:
             r.timing.finish(last[2])
     return runs,dict(samples=samples,span=span,segments=segments,manual=manual,active=active,
-                     first_at=first_at,last_at=last_at,unlinked=len(labels)-len(runs[0].labels))
+                     first_at=first_at,last_at=last_at,interventions=interventions,unlinked=len(labels)-len(runs[0].labels))
 
 
 def seconds(values):
@@ -357,6 +385,60 @@ def timing_table(runs):
     return lines
 
 
+def percent(hits,total):
+    return f'{hits/total:.1%} ({hits}/{total})' if total else '—'
+
+
+def viewer_review(runs, stats):
+    """Human interventions and predicted marker timing use different denominators."""
+    lines=['','#### Viewer experience','']
+    live=runs[0]
+    timing=live.timing
+    issues=list(stats.get('interventions',()))
+    for at,delay,leak in timing.incidents:
+        if delay is None:
+            issues.append((0,at,'Missed entire marked ad interval'))
+        elif delay:
+            issues.append((0 if delay>5000 else 1 if delay>2000 else 2,at,
+                           f'Mute delayed {delay/1000:.3f}s from marker start'))
+        if leak:
+            issues.append((0 if leak>5000 else 1,at,f'Audio reopened for {leak/1000:.3f}s during marker'))
+    if any(level==0 for level,_,_ in issues):
+        lines.append(f"**High priority** · {sum(level==0 for level,_,_ in issues)} events to review")
+    elif issues:
+        lines.append('**Timing issues to review.**')
+    else:
+        lines.append('**No logged incidents in this sample.** Unflagged viewing cannot establish satisfaction.')
+    if issues:
+        lines+=['','**Live detector and viewer reports** · High priority first. Times are local. '
+                'A native unmute needs review and does not assign a show label.',
+                '', '| Priority | Time | What happened |','|---|---|---|']
+        for level,at,detail in sorted(issues):
+            when=datetime.fromtimestamp(at/1000).strftime('%Y-%m-%d %H:%M:%S')
+            lines.append(f"| {('High','Medium','Minor')[level]} | {when} | {detail} |")
+    delayed=sum(d>5000 for d in timing.releases)
+    if delayed or timing.censored:
+        lines+=['',f'**Check program returns** · {delayed} observed releases more than 5s after a marker '
+                f'and {len(timing.censored)} unresolved releases. Marker end cannot confirm when the show resumed.']
+    lines+=['','Only explicit linked flags count toward accuracy. These are selected moments. '
+            'Timing starts at a player marker, which may be later than the actual ad. '
+            'Manual holds still produce predictions. A dash means no examples.',
+            '', '| Detector | Flag accuracy | Show playing | Ad muted | Marked starts muted within 2s | '
+            'Minor delay ≤2s | >2–5s | >5s | Missed |',
+            '|---|---:|---:|---:|---:|---:|---:|---:|---:|']
+    for r in runs:
+        a,n,s,m=r.results()
+        t=r.timing
+        minor=sum(0<d<=2000 for d in t.entries)
+        medium=sum(2000<d<=5000 for d in t.entries)
+        severe=sum(d>5000 for d in t.entries)
+        missed=t.spans-len(t.entries)
+        counts=f'{minor} | {medium} | {severe} | {missed}' if t.spans else '— | — | — | —'
+        lines.append(f'| {r.name()} | {percent(a+s,n+m)} | {percent(s,m)} | {percent(a,n)} | '
+                     f'{percent(len(t.entries)-medium-severe,t.spans)} | {counts} |')
+    return lines
+
+
 def summary(runs,stats):
     live=runs[0]
     samples=stats['samples']
@@ -369,6 +451,8 @@ def summary(runs,stats):
         lines.insert(0,f"Observed from {local(stats['first_at'])} to {local(stats['last_at'])} local time.")
     recorded=[r for r in runs if r.config is None]
     simulated=[r for r in runs if r.config is not None]
+    # Show all recorded modes before the exploratory grid.
+    lines+=viewer_review(recorded+simulated,stats)
     lines+=timing_table(recorded+simulated)
     lines+=['','#### Flag accuracy and predicted mute totals','']
     times=sorted(t for t,_,_ in live.labels)
@@ -424,12 +508,13 @@ def report(db,lo,hi,labels):
            '- **False mutes** show muted show flags / linked show flags, distinct mute episodes touching those flags, '
            'and median / maximum full episode lengths when both ends are observed. Only the flagged moment '
            'is confirmed as show. Unmarked time is unknown.']
-    pairs=db.execute('SELECT DISTINCT source,channel FROM traces WHERE end>=? AND start<? ORDER BY source,channel',
+    pairs=db.execute('SELECT DISTINCT source,channel,version FROM traces WHERE end>=? AND start<? ORDER BY source,channel,version DESC',
                      (lo,hi)).fetchall()
-    for source,channel in pairs:
+    for source,channel,version in pairs:
         name=labels.get(source,'LAN '+source[:8])
-        lines+=['',f'### {name} · {channel}','']
-        lines+=summary(*compare(db,source,channel,lo,hi,include_modes=True))
+        suffix=' · Guarded live' if version==2 else ' · previous live mode' if channel in ('CNBC','TNT') else ''
+        lines+=['',f'### {name} · {channel}{suffix}','']
+        lines+=summary(*compare(db,source,channel,lo,hi,include_modes=True,version=version))
     if not pairs:
         lines+=['','No decision traces received in this period.']
     return lines

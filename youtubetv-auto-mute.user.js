@@ -2,7 +2,7 @@
 // @name         YTTV Auto-Mute (v5.1.0)
 // @namespace    http://tampermonkey.net/
 // @description  Mute YouTube TV commercial breaks using captions and player signals. Includes optional start muted and local diagnostics.
-// @version      5.7.0
+// @version      5.8.0
 // @updateURL    https://raw.githubusercontent.com/HouseofTyrell/YTTV-CNBC-AutoMute/main/youtubetv-auto-mute.user.js
 // @downloadURL  https://raw.githubusercontent.com/HouseofTyrell/YTTV-CNBC-AutoMute/main/youtubetv-auto-mute.user.js
 // @match        https://tv.youtube.com/watch/*
@@ -93,6 +93,7 @@
     startMuted:false,
     tntConservative:true,
     tntBreakStart:true,
+    guardedPlayback:true,
     shadowMode:true,
     replayLogging:true,
     learnCorrections:false,
@@ -825,7 +826,7 @@
   // Each candidate keeps separate decision history. Only production calls setMuted.
   const holdLimits = {breakHold:6000, hold15:15000, hold30:30000};
   const modes = ['production','aggressive','conservative','adaptive','breakHold','legacy516','legacy520','hold30','confirmedBreak','adaptiveSports','commentaryGuard','hold15','adEvidence','breakStart'];
-  const modeLabel = name => name === 'breakStart' ? 'Break Start' :
+  const modeLabel = name => name === 'guarded' ? 'Guarded' : name === 'breakStart' ? 'Break Start' :
     name === 'adEvidence' ? 'Ad Evidence' :
     name === 'conservative' ? 'Conservative' :
     name === 'commentaryGuard' ? 'Commentary Guard' :
@@ -954,7 +955,8 @@
   let channel = 'Unknown', channelOverride = '', nextChannelCheck = 0, blockedChannel = '';
   let liveMode = 'hold15';
   let lastTnt = null;
-  const liveDetector = () => liveMode !== 'hold15' ? candidates[1] : State;
+  let guardedState;
+  const liveDetector = () => liveMode==='guarded' ? guardedState : liveMode !== 'hold15' ? candidates[1] : State;
   const liveThreshold = () => liveMode !== 'hold15' ? Math.min(100,S.confidenceThreshold+5) : S.confidenceThreshold;
   let unblockAt = 0;
   let sealed = [], pendingSkips = [];
@@ -962,7 +964,8 @@
     if (!paired() || !(pending.watched || pending.flags || pending.cutoutOffers || pending.cutoutResumes ||
         pending.evidenceStarts || pending.evidenceShort || pending.startPlayer || pending.startRepeat ||
         pending.startShort || pending.startLearned || pendingSkips.length || probe)) return;
-    const metrics = {...pending,activeTuning:Number(Date.now()<activeUntil),tntLive:Number(liveMode!=='hold15'),
+    const metrics = {...pending,activeTuning:Number(Date.now()<activeUntil),tntLive:Number(channel==='TNT' && liveMode!=='hold15'),
+      ...(liveMode==='guarded' ? {guardedLive:1} : {}),
       startLive:Number(liveMode==='breakStart'),
       cutoutReady:Number(cutoutAvailable(Date.now())), cutoutSkips:pendingSkips,
       manualHold:Number(State.manualMuteActive),playerMuted:State.videoRef ? Number(State.videoRef.muted) : -1};
@@ -972,13 +975,16 @@
     pending = emptyMetrics();
   }
   function setChannel(next) {
-    const nextMode = next === 'TNT' && S.tntConservative === true ?
+    const priorMode = next === 'TNT' && S.tntConservative === true ?
       (S.tntBreakStart === true ? 'breakStart' : 'conservative') : 'hold15';
+    const nextMode = S.guardedPlayback===true && (next==='CNBC' || priorMode==='breakStart') ?
+      'guarded' : priorMode;
     if (next === channel && nextMode === liveMode) return;
     endPrediction(next === channel ? 'settingsReset' : next === 'Unknown' ? 'unknownChannel' : 'channelChanged');
     sealMetrics();
     channel = next;
     liveMode = nextMode;
+    guardedState = newDetector();
     endReplay();
     opening = null;
     adWindow = null;
@@ -1036,7 +1042,7 @@
   let pair = hasGM_get ? kvGet(pairKey,'') : '';
   function paired() { return !!pair && S.shadowMode; }
   const recordingReplay = () => paired() && S.replayLogging===true && !clearing;
-  // Wire format 1. Keep these numeric IDs stable across releases (analysis/replay.py).
+  // Both wire versions share the same signal and prediction order. Keep these numeric IDs stable across releases (analysis/replay.py).
   const replaySignals = 'domAdShowing hardPhrase breakCue brandDetected adContext ctaDetected offerDetected urlOrPhone textFeatures caseShift imperativeVoice shortPunchyLines captionLoss captionGapReturn captionBottomed testimonialAd programAllow returnFromBreak anchorName guestIntro segmentName speakerMarker conversational correction mildGate'.split(' ');
   const replayReasons = 'START_PLAYER START_REPEAT corroborated CC_EXTENSION HOLD_WAIT HOLD_CONFIRMED HOLD_TIMEOUT PLAYER_AD AD_LOCK CC_UNAVAILABLE returnFromBreak programAllow correction anchorOrSpeaker CONFIDENCE_HIGH PROGRAM_QUORUM_MET CHECKING_RETURN CHECKING_AD LOW_CONFIDENCE'.split(' ');
   function sealReplay() {
@@ -1048,9 +1054,11 @@
   function endReplay() {
     sealReplay();
     replayRun=null;
+    State.nativeReturnAt = null;
   }
   function discardReplay(storage=true) {
     replayPacket=replayRun=null;
+    State.nativeReturnAt = null;
     replayPending=[];
     if (storage) kvSet(replayKey,[]);
   }
@@ -1063,8 +1071,10 @@
     const flags=[fresh,newLine,env.unavailable,mild,env.captionsExist,env.captionsBottomed,
       playByPlay.test(text),matched,State.manualMuteActive,!State.enabled,
       at<State.manualOverrideUntil,at<State.correctionMuteUntil,at<activeUntil,decision.shouldMute,
-      liveMode==='breakStart',liveMode==='conservative',
-      opening?.playerMarker].reduce((n,v,i)=>v?n|(1<<i):n,0);
+      liveMode==='breakStart' || liveMode==='guarded',liveMode==='conservative' || liveMode==='guarded',
+      opening?.playerMarker, State.nativeReturnAt!=null && at>=State.nativeReturnAt &&
+        at-State.nativeReturnAt<=2500 && decision.reason==='MANUAL_OVERRIDE'].reduce((n,v,i)=>v?n|(1<<i):n,0);
+    State.nativeReturnAt = null;
     const predictions=modes.reduce((n,name,i)=>rows[name].mute?n|(1<<i):n,0);
     // Only numbers. Never serialize signal matches, caption text, fingerprints or player metadata.
     const row=[0,flags,p.score,p.threshold,Math.min(60000,Math.max(0,env.noCcMs)),
@@ -1080,7 +1090,7 @@
         replayPacket.trace.rows.length>=128)) sealReplay();
     if (!replayPacket) {
       replayBytes=0;
-      replayPacket={channel,trace:{v:1,sid:replayRun.id,seq:replayRun.seq++,start:at,rows:[]}};
+      replayPacket={channel,trace:{v:liveMode==='guarded'?2:1,sid:replayRun.id,seq:replayRun.seq++,start:at,rows:[]}};
     }
     const trace=replayPacket.trace;
     row[0]=at-trace.start;
@@ -1104,6 +1114,10 @@
     guard = shortMute = adWindow = null;
     holds = Object.fromEntries(Object.keys(holdLimits).map(name => [name,{start:null,votes:0,last:null,muted:false}]));
   }
+  function newDetector() {
+    return {adLockUntil:0, baseMuted:false, lastStrongProgramMs:0,
+      lastProgramGoodMs:0, lastCaptionLossEndMs:0, programVotes:0, programQuorumCount:0};
+  }
   function resetShadow(preserveLive=false) {
     endReplay();
     endPrediction('settingsReset');
@@ -1111,11 +1125,11 @@
     confirmed = null;
     previous = null;
     resetHolds();
-    const detector = () => ({adLockUntil:0, baseMuted:false, lastStrongProgramMs:0,
-      lastProgramGoodMs:0, lastCaptionLossEndMs:0, programVotes:0, programQuorumCount:0});
-    baseline = detector();
+    baseline = newDetector();
+    if (!preserveLive || liveMode!=='guarded') guardedState = newDetector();
+    else clearGuardCues(guardedState);
     const active = preserveLive && liveMode!=='hold15' && candidates?.[1];
-    candidates = modes.slice(1,4).map(detector);
+    candidates = modes.slice(1,4).map(newDetector);
     if (active) candidates[1] = active;
     matched = false;
     lastKeys = [];
@@ -1482,7 +1496,7 @@
       }
     }
     if (now>=w.until) w.match = null;
-    w.playerMarker = (!base.mute || recordingReplay()) && extraPlayerAd(State.videoRef);
+    w.playerMarker = (!base.mute || liveMode==='guarded' || recordingReplay()) && extraPlayerAd(State.videoRef);
     const marker = !base.mute && w.playerMarker;
     const extra = !base.mute && (marker || now<w.until);
     if (extra && w.extraSince===null) {
@@ -1555,6 +1569,7 @@
     nextChannelCheck = 0;
   }
   function onCutoutSeek() {
+    clearGuardCues(guardedState);
     markPlayerReset('seek');
   }
   function playbackIssue(video, now) {
@@ -1710,7 +1725,73 @@
     const choice = decide(score,signals,fresh,newLine,unavailable,state,threshold);
     return {choice, row:modeRecord(choice,score,threshold,state,bonus,now)};
   }
-  function shadowSample(text, signals, confidence, fresh, newLine, unavailable, automatic, playerAd, mild, oldFrame={signals,confidence}, hold15, now=Date.now(), env, seed, conservative, start) {
+  // The guarded detector owns its own lock and votes. Its input is the same
+  // score as Conservative. Break Start and Hold 15s remain independent controls.
+  function clearGuardCues(state) {
+    state.pending = state.firstLock = state.lastPlay = state.lastTalk = null;
+    state.lossStart = null;
+    state.wasPlay = false;
+    state.lastAd = 0;
+    state.at = null;
+  }
+  function guardedDecision(state, score, threshold, signals, fresh, newLine, unavailable,
+                           play, rolls, playerMarker, repeatMs, now, tnt=false) {
+    if (state.at == null || now < state.at || now-state.at > 2500) clearGuardCues(state);
+    state.at = now;
+    const has = name => signals.some(s=>s.source===name);
+    const direct = playerMarker || has('domAdShowing') || repeatMs>0;
+    const explicit = has('hardPhrase') || has('breakCue');
+    const sales = explicit || ['adContext','urlOrPhone','offerDetected','brandDetected','ctaDetected'].some(has);
+    const rising = fresh && play && !state.wasPlay;
+    if (fresh) state.wasPlay = play;
+    if (sales || direct) state.lastAd = now;
+
+    // A short first-person quote and caption position alone often describe a game.
+    const entering = !state.baseMuted && now>=state.adLockUntil && !direct && !unavailable;
+    const weak = entering && !sales && has('testimonialAd') && signals.every(s=>
+      s.weight<=0 || ['shortPunchyLines','captionBottomed','captionGapReturn','testimonialAd','textFeatures'].includes(s.source));
+    if (entering && !explicit && score>=threshold) state.pending ??= now;
+    else state.pending = null;
+    const wait = state.pending!==null && now-state.pending<500;
+    // On TNT a stretch of rolling commentary may go completely quiet.
+    // Latch eligibility at the first qualifying score, even as old rolls expire.
+    const pureLoss = tnt && entering && signals.length===1 && has('captionLoss');
+    if (!pureLoss) state.lossStart = null;
+    else if (score>=threshold && state.lossStart===null) state.lossStart = rolls>=12 ? now : -1;
+    const gapWait = state.lossStart!==null && state.lossStart>=0 && now-state.lossStart<10000;
+    let choice = decide(weak || wait || gapWait ? threshold-1 : score, signals, fresh, newLine, unavailable, state, threshold);
+
+    // Count new play-by-play sequences, never individual words of one caption.
+    if (state.adLockUntil>now) state.firstLock ??= now;
+    else state.firstLock = null;
+    if (state.firstLock===null || sales || direct || unavailable) {
+      state.lastPlay = state.lastTalk = null;
+    } else {
+      const talk = newLine && rolls>=12 && has('speakerMarker') && has('conversational') &&
+        !has('shortPunchyLines') && !has('imperativeVoice');
+      const returned = (rising && state.lastPlay!==null && now-state.lastPlay<=10000) ||
+        (talk && state.lastTalk!==null && now-state.lastTalk<=8000);
+      if (rising) state.lastPlay = now;
+      if (newLine) state.lastTalk = talk ? now : null;
+      if (returned && now-state.firstLock>=15000 && now-state.lastAd>=3000) {
+        state.baseMuted = false;
+        state.adLockUntil = state.graceUntil = state.returnVote = 0;
+        state.programVotes = state.programQuorumCount = state.lastProgramGoodMs = 0;
+        state.lastStrongProgramMs = now;
+        state.firstLock = null;
+        choice = {shouldMute:false, reason:'PROGRAM_CONFIRMED', trigger:'corroborated', phase:'program'};
+      }
+    }
+    const row = modeRecord(choice,score,threshold,state,0,now);
+    if (direct && !choice.shouldMute) {
+      const marker = playerMarker || has('domAdShowing');
+      const reason = marker ? 'START_PLAYER' : 'START_REPEAT';
+      choice = {shouldMute:true, reason, phase:'commercial'};
+      Object.assign(row,{mute:true, reason, lock:marker ? 0 : Math.ceil(repeatMs/1000), votes:0});
+    }
+    return {choice,row};
+  }
+  function shadowSample(text, signals, confidence, fresh, newLine, unavailable, automatic, playerAd, mild, oldFrame={signals,confidence}, hold15, now=Date.now(), env, seed, conservative, start, guardedRow, sportsRow) {
     if (!S.shadowMode) return;
     if (fresh) {
       lastKeys = tokens(text);
@@ -1737,7 +1818,7 @@
         candidateDecision(i,confidence,signals,fresh,newLine,unavailable,mild,now,bonus).row;
     }
     rows.breakStart = start || rows.hold15;
-    rows.production = rows[liveMode];
+    rows.production = guardedRow || rows[liveMode];
     const dt = now-lastSample;
     const continuous = previous && dt >= 0 && dt <= Math.max(2500, S.intervalMs*2);
     baseline.lastCaptionLossEndMs = State.lastCaptionLossEndMs;
@@ -1748,7 +1829,7 @@
       rows[name] = breakHold(name, legacy520, signals, newLine, now);
     if (!continuous) confirmed = null;
     rows.confirmedBreak = confirmedBreak(rows.production,text,signals,fresh,newLine,unavailable,now);
-    rows.adaptiveSports = sportsSample(now,continuous);
+    rows.adaptiveSports = sportsRow || sportsSample(now,continuous);
     rows.commentaryGuard = commentaryGuard(rows.hold15,seed,text,env,fresh,newLine,unavailable,now);
     rows.adEvidence = adEvidence(rows.production,text,signals,fresh,unavailable,continuous,now);
     countShortMutes(rows,continuous,now);
@@ -2251,7 +2332,7 @@
       _passiveFlushTimer = null;
       if (!clearing && _passiveDirty) {
         kvSet(PASSIVE_LOG_KEY, State.passiveLog);
-        kvSet(PASSIVE_META_KEY, { sessionStart: State.passiveSessionStart, version: '5.7.0' });
+        kvSet(PASSIVE_META_KEY, { sessionStart: State.passiveSessionStart, version: '5.8.0' });
         _passiveDirty = false;
       }
     }, 10000);
@@ -2272,7 +2353,7 @@
       .filter(r => r.event === 'boundary')
       .map(r => ({ type: r.type, t: r.t, trigger: r.trigger }));
     const report = {
-      version: '5.7.0',
+      version: '5.8.0',
       format: 'passive_log',
       sessionStart: new Date(State.passiveSessionStart).toISOString(),
       savedAt: new Date().toISOString(),
@@ -2290,7 +2371,7 @@
     const pad = n => String(n).padStart(2, '0');
     const d = new Date(State.passiveSessionStart);
     const n = new Date();
-    const name = `yttp_passive_${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}-${pad(n.getHours())}${pad(n.getMinutes())}_v5.7.0.json`;
+    const name = `yttp_passive_${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}-${pad(n.getHours())}${pad(n.getMinutes())}_v5.8.0.json`;
     downloadText(name, JSON.stringify(report, null, 2));
     log('Passive log auto-saved:', name, `(${State.passiveLog.length} entries)`);
   }
@@ -2397,6 +2478,13 @@
           accrueMuteTime(now);
           offerCutout(now,true);
         } else blockCutout(a.hard ? 'playerUnmuted' : 'volumeChanged');
+      }
+      // Only report a trusted control restoring audio we actually muted.
+      // A player reset, passive hold, fade or tuning click is not a native unmute.
+      if (now<nativeIntentUntil && State.enabled && State.autoMuted && State.lastMuteState &&
+          !a.frame && v===State.videoRef && v.volume>0.01 && recordingReplay() &&
+          (a.hard ? a.expectedMute : changedVolume && a.expected<=0.01)) {
+        State.nativeReturnAt = now;
       }
       State.manualOverrideUntil = now + S.manualOverrideMs;
       if (recentCutout?.playerReturn) updateCutoutButton();
@@ -2555,6 +2643,7 @@
       }
     }
     if (video === State.videoRef) return;
+    clearGuardCues(guardedState);
     markPlayerReset('player');
     State.videoRef?.removeEventListener('seeking',onCutoutSeek);
     nativeIntentUntil = 0;
@@ -2573,11 +2662,13 @@
           State.adLockUntil = Date.now() + Math.min(30000, S.minAdLockMs);
           baseline.adLockUntil = State.adLockUntil;
           baseline.baseMuted = true;
-          if (S.tntConservative) {
+          if (S.tntConservative || S.guardedPlayback) {
             refreshChannel(true);
             if (liveMode !== 'hold15') {
               candidates[1].adLockUntil = State.adLockUntil;
               candidates[1].baseMuted = true;
+              liveDetector().adLockUntil = State.adLockUntil;
+              liveDetector().baseMuted = true;
             }
           }
           State.autoMuted = State.baseMuted = true;
@@ -2744,24 +2835,36 @@
     // work offline, with shadows disabled and if a diagnostic ever fails.
     const conservative = liveMode !== 'hold15' ?
       candidateDecision(1,confidence,signals,fresh,newLine,unavailable,allMild,t) : null;
-    const primary = conservative?.row || hold15;
+    const guarded = liveMode==='guarded';
+    const primary = channel==='TNT' && conservative ? conservative.row : hold15;
     let start = primary;
-    if (liveMode==='breakStart' || S.shadowMode) {
+    if (liveMode==='breakStart' || guarded || S.shadowMode) {
       try { start = breakStart(primary,ccText,signals,fresh,unavailable,t); }
       catch (error) { opening = null; log('Break Start skipped',error); }
     }
-    const production = liveMode==='breakStart' ? start : primary;
+    let guardedResult, sportsRow;
+    if (guarded) {
+      const elapsed = t-guardedState.at;
+      try { sportsRow = sportsSample(t,guardedState.at!=null && elapsed>=0 && elapsed<=2500); }
+      catch (error) { sports = null; log('Sports cues unavailable',error); }
+      guardedState.lastCaptionLossEndMs = State.lastCaptionLossEndMs;
+      guardedResult = guardedDecision(guardedState,conservative.row.score,liveThreshold(),
+        signals,fresh,newLine,unavailable,playByPlay.test(ccText),sportsRow?.score || 0,
+        opening?.playerMarker, start.reason==='START_REPEAT' ? opening.until-t : 0,t,channel==='TNT');
+    }
+    const production = guarded ? guardedResult.row : liveMode==='breakStart' ? start : primary;
     State.currentConfidence = production.score;
     State.autoMuted = production.mute;
-    if (production!==primary) State.phase = 'commercial';
+    if (guarded) State.phase = guardedResult.choice.phase;
+    else if (production!==primary) State.phase = 'commercial';
     else if (conservative) State.phase = conservative.choice.phase;
     else if (production.mute && !base.shouldMute) State.phase = 'suspected return';
-    const automatic = production!==primary ? {shouldMute:true,reason:production.reason,phase:State.phase} :
+    const automatic = guarded ? guardedResult.choice : production!==primary ? {shouldMute:true,reason:production.reason,phase:State.phase} :
       conservative?.choice || (production === record ? base :
       {shouldMute:production.mute, reason:production.reason, phase:State.phase});
     let sample;
     try {
-      sample = shadowSample(ccText, signals, confidence, fresh, newLine, unavailable, base, domAdShowing, allMild, oldFrame, hold15, t, env, seed, conservative?.row, start);
+      sample = shadowSample(ccText, signals, confidence, fresh, newLine, unavailable, base, domAdShowing, allMild, oldFrame, hold15, t, env, seed, conservative?.row, start, guardedResult?.row, sportsRow);
     } catch (error) { log('Shadow sample skipped',error); }
     passiveBoundaryCheck(production.score, automatic, signals);
     if (fresh && automatic.reason === 'PROGRAM_CONFIRMED') State.correctionMuteUntil=0;
@@ -3159,10 +3262,11 @@
 
     if(video){
       resetHolds();
+      clearGuardCues(guardedState);
       State.autoMuted = !wasMuted;
       if(wasMuted){
         State.correctionMuteUntil=0;
-        for (const detector of [State,...candidates,baseline]) {
+        for (const detector of [State,...candidates,baseline,guardedState]) {
           detector.baseMuted = false;
           detector.adLockUntil = detector.graceUntil = detector.returnVote = 0;
           detector.programQuorumCount = S.programQuorumLines;
@@ -3173,7 +3277,7 @@
         State.correctionMuteUntil=Date.now()+S.manualOverrideMs;
         State.manualOverrideUntil=0;
         const now = Date.now();
-        for (const detector of [State,...candidates]) {
+        for (const detector of [State,...candidates,guardedState]) {
           detector.adLockUntil = now + Math.max(90000,S.minAdLockMs);
           detector.graceUntil = detector.adLockUntil + 15000;
           detector.baseMuted = true;
@@ -3342,7 +3446,7 @@
     const flags = State.tuningFlags;
     const mutedCount = snaps.filter(s => s.autoMuted).length;
     const report = {
-      version: '5.7.0',
+      version: '5.8.0',
       reportType: 'tuning_session',
       sessionId: 'tuning-' + new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19),
       startTime: new Date(State.tuningStartMs).toISOString(),
@@ -3386,6 +3490,7 @@
     { id:'hideCaptions', tab:'general', type:'checkbox', label:'Hide captions while detecting ads' },
     { id:'useTrueMute', tab:'general', type:'checkbox', label:'Mute ads completely (off uses 1% volume)' },
     { id:'tntConservative', tab:'general', type:'checkbox', label:'Use Conservative on TNT (+5 threshold, no 15s hold)' },
+    { id:'guardedPlayback', tab:'general', type:'checkbox', label:'Guard against short mutes on CNBC and TNT' },
     { id:'tntBreakStart', tab:'general', type:'checkbox', label:'Add Break Start to Conservative on TNT' },
     { id:'shadowMode', tab:'actions', type:'checkbox', label:'Compare shadow decisions and learn fingerprints locally' },
     { id:'replayLogging', tab:'actions', type:'checkbox', label:'Send numeric signals and timing for offline backtesting when paired' },
@@ -3573,7 +3678,7 @@
 
     panel.innerHTML = _html(`
       <div style="display:flex;align-items:center;gap:8px;padding:10px 12px;border-bottom:1px solid #333;">
-        <div style="font-weight:600;font-size:14px;">YTTV Auto-Mute v5.7.0 — Settings</div>
+        <div style="font-weight:600;font-size:14px;">YTTV Auto-Mute v5.8.0 — Settings</div>
         <div style="margin-left:auto;display:flex;gap:8px;">
           <button id="yttp-save" style="${btnS}">Save & Apply</button>
           <button id="yttp-close" style="${btnS};background:#444">Close</button>
@@ -3643,7 +3748,7 @@
       r.readAsText(f);
     };
     panel.querySelector('#refreshDetection').onclick = () => {
-      const USER_PREFS = ['startMuted','tntConservative','tntBreakStart','shadowMode','replayLogging','learnCorrections','keepCaptions','useTrueMute','debug','showTuningUI','hideCaptions','showHUD','hudAutoOnMute','showConfidenceMeter','showHudSlider','confidenceMeterStyle','confidenceThreshold','hudAutoDelayMs','hudFadeMs','hudSlidePx','captionLogLimit','volumeRampMs','passiveLogging'];
+      const USER_PREFS = ['startMuted','tntConservative','tntBreakStart','guardedPlayback','shadowMode','replayLogging','learnCorrections','keepCaptions','useTrueMute','debug','showTuningUI','hideCaptions','showHUD','hudAutoOnMute','showConfidenceMeter','showHudSlider','confidenceMeterStyle','confidenceThreshold','hudAutoDelayMs','hudFadeMs','hudSlidePx','captionLogLimit','volumeRampMs','passiveLogging'];
       const preserved = {};
       USER_PREFS.forEach(k => { if (k in S) preserved[k] = S[k]; });
       S = { ...DEFAULTS, ...preserved };
@@ -3738,7 +3843,7 @@
       State.passiveSessionStart = Date.now();
       State.passiveLog = [];
     }
-    passiveEvent('session_start', { version: '5.7.0', url: location.href });
+    passiveEvent('session_start', { version: '5.8.0', url: location.href });
     schedulePassiveFlush();
   }
   startPassiveSaveTimer();
@@ -3755,9 +3860,9 @@
     if (S.passiveLogging) {
       passiveEvent('session_end');
       kvSet(PASSIVE_LOG_KEY, State.passiveLog);
-      kvSet(PASSIVE_META_KEY, { sessionStart: State.passiveSessionStart, version: '5.7.0' });
+      kvSet(PASSIVE_META_KEY, { sessionStart: State.passiveSessionStart, version: '5.8.0' });
       passiveAutoSave();
     }
   });
-  log('Booted v5.7.0',{signals:SignalCollector.signals.length,phraseCategories:Object.keys(PhraseIndex.lists).length,confidenceThreshold:S.confidenceThreshold,hideCaptions:S.hideCaptions,confidenceMeter:S.showConfidenceMeter,hudSlider:S.showHudSlider});
+  log('Booted v5.8.0',{signals:SignalCollector.signals.length,phraseCategories:Object.keys(PhraseIndex.lists).length,confidenceThreshold:S.confidenceThreshold,hideCaptions:S.hideCaptions,confidenceMeter:S.showConfidenceMeter,hudSlider:S.showHudSlider});
 })();
