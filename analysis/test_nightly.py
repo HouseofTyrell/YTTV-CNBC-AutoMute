@@ -429,6 +429,82 @@ class Nightly(unittest.TestCase):
         self.assertIn('Break Hold 15s | 15.0 | 15.0 | 0.0 | 0 | 1/1 |',second)
         self.assertNotIn('v5.4.3 comparison',report)
 
+    def test_break_start_reports_live_and_shadow_exposure_separately(self):
+        fields=nightly.FIELDS+nightly.STATUS_FIELDS+nightly.ACTIVITY_FIELDS+nightly.HOLD_FIELDS+nightly.FIELDS56
+        def packet(m,channel='TNT',uid='a'):
+            iv=os.urandom(12)
+            msg=dict(id=uid*32,stamp=self.stamp,channel=channel,metrics=m)
+            return iv+AESGCM(self.key).encrypt(iv,json.dumps(msg).encode(),b'yttv-1')
+        live=dict.fromkeys(fields,0)
+        live.update(tntLive=1,startLive=1,watched=60000,activeMs=20000,cutoutSkips=[],flags=1,softFlags=1,
+                    startPlayer=1,startShort=1)
+        for mode in nightly.MODES56:
+            if mode in ('production','breakStart','adEvidence','confirmedBreak'):
+                live[mode+'Muted']=live[mode+'ActiveMuted']=2000
+            else:
+                live[mode+'Diff']=live[mode+'ActiveDiff']=2000
+        for bad in [dict(startLive=2),dict(tntLive=0),dict(breakStartMuted=0),dict(conservativeDiff=0),
+                    dict(conservativeActiveDiff=0),dict(startPlayer=True),dict(startLearned=2),dict(startShort=-1)]:
+            with self.subTest(bad=bad),self.assertRaises(ValueError):
+                nightly.accept(packet(live|bad))
+        with self.assertRaises(ValueError):
+            nightly.accept(packet(live,'ABC'))
+        nightly.accept(packet(live))
+        off=dict.fromkeys(fields,0)
+        off.update(watched=120000,tntLive=1,cutoutSkips=[],breakStartMuted=9000,breakStartDiff=9000,startRepeat=1)
+        with self.assertRaises(ValueError):
+            nightly.accept(packet(off|dict(breakStartDiff=0)))
+        nightly.accept(packet(off,uid='b'))
+        nightly.accept(packet(off|dict(tntLive=0),'CNBC','c'))
+        older={k:v for k,v in off.items() if k not in nightly.START_FIELDS}
+        nightly.accept(packet(older,uid='d'))
+        with sqlite3.connect(nightly.ROOT/'stats.sqlite') as db:
+            rows=[json.loads(raw) for raw, in db.execute('SELECT metrics FROM batches')]
+        report='\n'.join(nightly.summarize(rows,[]))
+        for label in ['v5.5.1 · TNT Conservative','v5.6.0 · TNT Conservative','v5.6.0 · Break Hold 15s']:
+            self.assertIn(label+' live comparison',report)
+        section=report.split('## v5.6.0 · TNT Break Start live comparison')[1]
+        self.assertIn('Same uploads only · 1.0 min',section)
+        self.assertIn('Production (TNT Break Start)',section)
+        self.assertIn('Break Start added 2.0s',section)
+        self.assertIn('Player indicators started 1',section)
+
+    def test_break_start_reasons_and_live_cutouts_are_checked_against_conservative(self):
+        f=self.example_flag()
+        f.update(liveMode='conservative',hold=False,player=0,override='auto')
+        for name in nightly.MODES56:
+            f['modes'].setdefault(name,dict(f['modes']['production']))
+        f['modes']['adaptiveSports'].update(reason='SPORTS_TRACKING',threshold=12,score=25)
+        row=f['modes']['breakStart']
+        row.update(mute=True,reason='START_PLAYER')
+        nightly.validate_snapshot(f,self.stamp,'TNT')
+        for bad in [dict(lock=1),dict(score=80),dict(mute=False),dict(reason='START_REPEAT'),dict(reason='AD_LOCK')]:
+            with patch.dict(row,bad),self.assertRaises(ValueError):
+                nightly.validate_snapshot(f,self.stamp,'TNT')
+        row.update(reason='START_REPEAT',lock=12)
+        nightly.validate_snapshot(f,self.stamp,'TNT')
+        with patch.dict(row,lock=13),self.assertRaises(ValueError):
+            nightly.validate_snapshot(f,self.stamp,'TNT')
+        with self.assertRaises(ValueError):
+            nightly.validate_snapshot(f|dict(liveMode='hold15'),self.stamp,'Unknown')
+        with self.assertRaises(ValueError):
+            nightly.validate_snapshot(f|dict(liveMode='breakStart'),self.stamp,'TNT')
+        f.update(liveMode='breakStart',kind='cutout',expected='show',player=1,endedAt=f['at']-100,
+                 durationMs=2000,mutedMs=dict.fromkeys(nightly.MODES56,0))
+        f['mutedMs']['adaptive']=2000
+        for name in ('production','breakStart','adEvidence','confirmedBreak'):
+            f['modes'][name]=dict(row)
+            f['mutedMs'][name]=2000
+        nightly.validate_snapshot(f,self.stamp,'TNT')
+        self.assertIn('Production (TNT Break Start)',' '.join(nightly.flag_lines(f)))
+        with self.assertRaises(ValueError):
+            nightly.validate_snapshot(f,self.stamp,'CNBC')
+        with patch.dict(f['modes']['aggressive'],row),self.assertRaises(ValueError):
+            nightly.validate_snapshot(f,self.stamp,'TNT')
+        f['mutedMs']['breakStart']=1800
+        with self.assertRaises(ValueError):
+            nightly.validate_snapshot(f,self.stamp,'TNT')
+
     def test_ad_evidence_comparison_requires_same_version_and_live_mode(self):
         fields=nightly.FIELDS+nightly.STATUS_FIELDS+nightly.ACTIVITY_FIELDS+nightly.HOLD_FIELDS+nightly.FIELDS551
         def packet(metrics,channel,uid):

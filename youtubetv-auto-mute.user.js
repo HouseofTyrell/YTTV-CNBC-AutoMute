@@ -2,7 +2,7 @@
 // @name         YTTV Auto-Mute (v5.1.0)
 // @namespace    http://tampermonkey.net/
 // @description  Mute YouTube TV commercial breaks using captions and player signals. Includes optional start muted and local diagnostics.
-// @version      5.5.1
+// @version      5.6.0
 // @updateURL    https://raw.githubusercontent.com/HouseofTyrell/YTTV-CNBC-AutoMute/main/youtubetv-auto-mute.user.js
 // @downloadURL  https://raw.githubusercontent.com/HouseofTyrell/YTTV-CNBC-AutoMute/main/youtubetv-auto-mute.user.js
 // @match        https://tv.youtube.com/watch/*
@@ -37,7 +37,7 @@
   Object.assign(NS,{intervalId:null,ccAttachTimer:null,ccObserver:null,
     hudEl:null,panelEl:null,hudText:'',hudTimer:null,hudAnimTimer:null,
     flagBtn:null,btnContainer:null,settingsBtn:null,muteBtn:null,tuningBtn:null,softFlagBtn:null,
-    cutoutBtn:null,cutoutMenu:null,addMinBtn:null,_lastUrl:location.href});
+    cutoutBtn:null,cutoutMenu:null,channelBtn:null,addMinBtn:null,_lastUrl:location.href});
 
   /* ---------- TRUSTED TYPES POLICY ---------- */
   let _ttPolicy;
@@ -92,6 +92,7 @@
     debug:false,
     startMuted:false,
     tntConservative:true,
+    tntBreakStart:true,
     shadowMode:true,
     learnCorrections:false,
     keepCaptions:false,
@@ -822,8 +823,9 @@
 
   // Each candidate keeps separate decision history. Only production calls setMuted.
   const holdLimits = {breakHold:6000, hold15:15000, hold30:30000};
-  const modes = ['production','aggressive','conservative','adaptive','breakHold','legacy516','legacy520','hold30','confirmedBreak','adaptiveSports','commentaryGuard','hold15','adEvidence'];
-  const modeLabel = name => name === 'adEvidence' ? 'Ad Evidence' :
+  const modes = ['production','aggressive','conservative','adaptive','breakHold','legacy516','legacy520','hold30','confirmedBreak','adaptiveSports','commentaryGuard','hold15','adEvidence','breakStart'];
+  const modeLabel = name => name === 'breakStart' ? 'Break Start' :
+    name === 'adEvidence' ? 'Ad Evidence' :
     name === 'conservative' ? 'Conservative' :
     name === 'commentaryGuard' ? 'Commentary Guard' :
     name === 'adaptiveSports' ? 'Adaptive Sports' :
@@ -905,13 +907,23 @@
       if (name) found.add(name);
     };
     const fields = ['data-network-name','data-channel-name','data-network','data-channel'];
+    let explicitLabel = false;
+    const inspectFields = el => {
+      for (const key of fields) {
+        const value = el.getAttribute(key);
+        if (value?.trim()) explicitLabel = true;
+        consider(value);
+      }
+    };
     const inspect = el => {
       if (el.closest('[hidden],[aria-hidden="true"],[role="listbox"],[role="grid"],.caption-window,.ytp-ce-element,.ytp-videowall-still')) return;
-      for (const key of fields) consider(el.getAttribute(key));
+      inspectFields(el);
+      if (el.matches('[class*="network-name"],[class*="channel-name"],.ytp-title-channel') &&
+          el.textContent.trim()) explicitLabel = true;
       for (const key of ['aria-label','title','alt']) consider(el.getAttribute(key));
       if (el.childElementCount === 0) consider(el.textContent);
     };
-    for (const el of [player, video]) for (const key of fields) consider(el.getAttribute(key));
+    for (const el of [player, video]) inspectFields(el);
     const selector = '[data-network-name],[data-channel-name],[data-network],[data-channel],'+
       '[class*="network-name"],[class*="channel-name"],[class*="network-logo"],[class*="channel-logo"],'+
       '[class*="network-logo"] img,[class*="channel-logo"] img,.ytp-title-channel, .ytp-title img[alt]';
@@ -932,18 +944,22 @@
         consider(el.content);
       for (const part of document.title.split(/\s+(?:[-–—|·])\s+/)) consider(part);
     }
-    return found.size === 1 ? [...found][0] : 'Unknown';
+    // Missing metadata can be transient during a break. Conflicts cannot.
+    return !found.size && !explicitLabel ? '' : found.size === 1 ? [...found][0] : 'Unknown';
   }
   let channel = 'Unknown', channelOverride = '', nextChannelCheck = 0, blockedChannel = '';
   let liveMode = 'hold15';
-  const liveDetector = () => liveMode === 'conservative' ? candidates[1] : State;
-  const liveThreshold = () => liveMode === 'conservative' ? Math.min(100,S.confidenceThreshold+5) : S.confidenceThreshold;
+  let lastTnt = null;
+  const liveDetector = () => liveMode !== 'hold15' ? candidates[1] : State;
+  const liveThreshold = () => liveMode !== 'hold15' ? Math.min(100,S.confidenceThreshold+5) : S.confidenceThreshold;
   let unblockAt = 0;
   let sealed = [], pendingSkips = [];
   function sealMetrics(probe=false) {
     if (!paired() || !(pending.watched || pending.flags || pending.cutoutOffers || pending.cutoutResumes ||
-        pending.evidenceStarts || pending.evidenceShort || pendingSkips.length || probe)) return;
-    const metrics = {...pending,activeTuning:Number(Date.now()<activeUntil),tntLive:Number(liveMode==='conservative'),
+        pending.evidenceStarts || pending.evidenceShort || pending.startPlayer || pending.startRepeat ||
+        pending.startShort || pending.startLearned || pendingSkips.length || probe)) return;
+    const metrics = {...pending,activeTuning:Number(Date.now()<activeUntil),tntLive:Number(liveMode!=='hold15'),
+      startLive:Number(liveMode==='breakStart'),
       cutoutReady:Number(cutoutAvailable(Date.now())), cutoutSkips:pendingSkips,
       manualHold:Number(State.manualMuteActive),playerMuted:State.videoRef ? Number(State.videoRef.muted) : -1};
     pendingSkips = [];
@@ -952,12 +968,14 @@
     pending = emptyMetrics();
   }
   function setChannel(next) {
-    const nextMode = next === 'TNT' && S.tntConservative === true ? 'conservative' : 'hold15';
+    const nextMode = next === 'TNT' && S.tntConservative === true ?
+      (S.tntBreakStart === true ? 'breakStart' : 'conservative') : 'hold15';
     if (next === channel && nextMode === liveMode) return;
     endPrediction(next === channel ? 'settingsReset' : next === 'Unknown' ? 'unknownChannel' : 'channelChanged');
     sealMetrics();
     channel = next;
     liveMode = nextMode;
+    opening = null;
     adWindow = null;
     guard = null;
     shortMute = null;
@@ -971,11 +989,33 @@
     nextChannelCheck = Date.now()+1000;
     let next = 'Unknown';
     try { next = detectChannel(State.videoRef); } catch {}
-    if (Date.now() >= unblockAt || (next !== 'Unknown' && next !== blockedChannel)) blockedChannel = '';
-    setChannel(channelOverride || (next === blockedChannel ? 'Unknown' : next));
+    const now = Date.now(), root = State.videoRef?.closest('.html5-video-player');
+    if (now >= unblockAt || (next && next !== 'Unknown' && next !== blockedChannel)) blockedChannel = '';
+    if (next && next === blockedChannel) next = 'Unknown';
+    if (channelOverride || !S.tntConservative || !S.tntBreakStart || !root) lastTnt = null;
+    else if (next === 'TNT') lastTnt = {root,at:now};
+    else if (!next && lastTnt?.root===root && now>=lastTnt.at && now-lastTnt.at<=10*60000) next = 'TNT';
+    else lastTnt = null;
+    setChannel(channelOverride || next || 'Unknown');
+    if (NS.channelBtn) {
+      const pinned = channelOverride==='TNT';
+      NS.channelBtn.hidden = !pinned && channel!=='Unknown';
+      const title = pinned ? 'Unpin TNT' : 'Use TNT';
+      if (NS.channelBtn.textContent!==title) NS.channelBtn.textContent = title;
+      NS.channelBtn.title = pinned ? 'Return this watch to automatic channel detection' :
+        'Channel unknown. Select TNT for this watch if you are on TNT.';
+    }
+  }
+  function chooseChannel(name) {
+    channelOverride = networks.includes(name) ? name : '';
+    refreshChannel(true);
+    tick();
+    updateSummary();
+    syncShadow(true);
   }
   function emptyMetrics() {
     const m = {shortMutes:0, shortAvoided:0, evidenceStarts:0, evidenceShort:0,
+      startPlayer:0, startRepeat:0, startShort:0, startLearned:0,
       cutoutOffers:0, cutoutResumes:0, cutoutPlayerReturns:0,
       activeMs:0, watched:0, matches:0, flags:0, manualMs:0, corrections:0, softFlags:0, manualFlags:0};
     for (const name of Object.keys(holdLimits))
@@ -996,10 +1036,11 @@
       bonus, lock:Math.max(0, Math.ceil(((decision.reason === 'CC_EXTENSION' ? state.graceUntil : state.adLockUntil)-Math.max(now,Date.now()))/1000)), votes:state.programVotes};
   }
   let previousHold = false, previous, candidates, lastSample, matched, lastKeys, lastHit;
-  let holds, baseline, confirmed = null, sports = null, guard = null, adWindow = null;
+  let holds, baseline, confirmed = null, sports = null, guard = null, adWindow = null, opening = null;
   let shortMute = null, predictionRun = null, muteRun = null, recentCutout = null;
   const cutoutWindowMs = 60000;
   function resetHolds() {
+    opening = null;
     guard = shortMute = adWindow = null;
     holds = Object.fromEntries(Object.keys(holdLimits).map(name => [name,{start:null,votes:0,last:null,muted:false}]));
   }
@@ -1012,7 +1053,7 @@
     const detector = () => ({adLockUntil:0, baseMuted:false, lastStrongProgramMs:0,
       lastProgramGoodMs:0, lastCaptionLossEndMs:0, programVotes:0, programQuorumCount:0});
     baseline = detector();
-    const active = preserveLive && liveMode==='conservative' && candidates?.[1];
+    const active = preserveLive && liveMode!=='hold15' && candidates?.[1];
     candidates = modes.slice(1,4).map(detector);
     if (active) candidates[1] = active;
     matched = false;
@@ -1202,10 +1243,12 @@
     return result;
   }
 
-  // Shadow only. Count new evidence on the current caption, never on the
+  // Count new evidence on the current caption, never on the
   // sliding scoring window. A rolling caption must not keep extending the lock.
   const playByPlay = /\b(?:(?:first|second|third|fourth|[1-4](?:st|nd|rd|th)) (?:and|&) (?:goal|ten|\d{1,2})|line of scrimmage|yards? to go|yard line|play clock|first down|touchdown|field goal|pass (?:is )?incomplete|shot clock|free throws?|three.pointer)\b/i;
   const evidenceLabels = {
+    START_PLAYER:'Player ad interruption or visible ad controls',
+    START_REPEAT:'Repeated opening from an earlier ad flag on this channel',
     AD_REPEAT:'Known commercial fingerprint',
     AD_TERMS:'Strong ad phrase',
     AD_PAIR:'Offer or contact details plus another sales cue within 8s'
@@ -1260,6 +1303,137 @@
     return extra ? {...base,mute:true,reason:w.reason,lock:Math.ceil((w.until-now)/1000),votes:0} : base;
   }
 
+  // Break Start adds mute time without changing Conservative's locks or votes.
+  // The short lookback holds only hashes in order of first observation.
+  const openingKey = 'yttv_openings_1';
+  const storedOpenings = kvGet(openingKey,null);
+  let openings = Array.isArray(storedOpenings) ? storedOpenings.slice(-128).filter(o=>
+    o && networks.includes(o.channel) && Number.isFinite(o.at) && Date.now()-o.at<30*86400000 &&
+    Array.isArray(o.keys) && o.keys.length>=3 && o.keys.length<=48 &&
+    o.keys.every(k=>typeof k==='string' && /^[a-z0-9]+-[a-z0-9]+$/.test(k))) : [];
+
+  function programLine(text) {
+    return playByPlay.test(text) || ['returnBreak','anchor','segment','allow'].some(k=>PhraseIndex.match(k,text));
+  }
+  // On first upgrade, use only the flagged caption of a recent confirmed TNT
+  // miss whose hashes are still labeled ad locally. Respect Forget fingerprints.
+  if (storedOpenings===null && S.shadowMode && S.tntBreakStart && S.tntConservative) {
+    const now = Date.now();
+    for (const entry of _feedbackLog.slice(-128)) {
+      const f = entry?.snapshot, text = entry?.captionText;
+      if (f?.channel!=='TNT' || f.expected!=='ad' || f.modes?.production?.mute!==false ||
+          !['auto','manual'].includes(f.override) || !Number.isFinite(f.at) || f.at>now ||
+          now-f.at>86400000 || typeof text!=='string' || programLine(text)) continue;
+      const keys = tokens(text).slice(-48);
+      if (keys.length>=3 && keys.every(key=>library.get(key)?.label==='ad'))
+        openings.push({channel:'TNT',at:f.at,keys});
+    }
+    kvSet(openingKey,openings);
+  }
+
+  function extraPlayerAd(video) {
+    const root = video?.closest('.html5-video-player');
+    if (!root || !video.isConnected || root.closest('[hidden],[aria-hidden="true"]')) return false;
+    if (root.classList.contains('ad-interrupting')) return true;
+    const selector = '.ytp-ad-preview-container,.ytp-ad-text,.ytp-ad-player-overlay-instream-info,'+
+      '.ytp-ad-skip-button,.ytp-skip-ad-button,.ytp-ad-visit-advertiser-button';
+    for (const node of root.querySelectorAll(selector)) {
+      if (node.closest('.html5-video-player')!==root || !node.getClientRects().length ||
+          node.closest('[hidden],[aria-hidden="true"],.caption-window,.ytp-caption-window-container')) continue;
+      const label = [node.getAttribute('aria-label'),node.textContent].join(' ');
+      if (!/\b(?:ad \d+ of \d+|visit advertiser|why this ad|skip ads?)\b/i.test(label)) continue;
+      let visible = true;
+      for (let el=node; el; el=el.parentElement) {
+        const style = getComputedStyle(el);
+        if (style.visibility==='hidden' || style.display==='none' || style.opacity==='0') {
+          visible = false;
+          break;
+        }
+        if (el===root) break;
+      }
+      if (visible) return true;
+    }
+    return false;
+  }
+
+  function learnOpening(snapshot, text) {
+    const w = opening;
+    if (!w || channel==='Unknown' || snapshot.age<0) return;
+    const now = snapshot.at;
+    const recent = w.history.filter(r=>now-r.at<=8000).map(r=>r.key);
+    if (snapshot.expected==='show') {
+      const rejected = new Set([...recent,...tokens(text)]);
+      openings = openings.filter(o=>o!==w.match && (o.channel!==channel || !o.keys.some(k=>rejected.has(k))));
+    } else {
+      // Only learn missed starts, never an override of an existing ad prediction.
+      if (snapshot.modes.production.mute || recent.length<3 ||
+          !['auto','manual'].includes(snapshot.override)) return;
+      openings = openings.filter(o=>now-o.at<30*86400000).slice(-127);
+      openings.push({channel,at:now,keys:recent});
+      add('startLearned');
+    }
+    w.history = [];
+    kvSet(openingKey,openings);
+  }
+
+  function repeatedOpening(w, keys, now) {
+    w.history = w.history.filter(r=>now-r.at<=8000);
+    let hit = false;
+    for (const key of keys) {
+      if (w.seen.has(key) || w.history.some(r=>r.key===key)) continue;
+      if (library.get(key)?.label==='program' && library.get(key).until>now) {
+        w.history = [];
+        continue;
+      }
+      w.history.push({key,at:now});
+      if (w.history.length>48) w.history.shift();
+      if (hit || w.history.length<3 || now<w.until) continue;
+      const [a,b,c] = w.history.slice(-3);
+      if (now-a.at>4000) continue;
+      // Three different six-word fragments must recur in the same order from
+      // one prior flag. The delay prevents an ad from recognizing itself.
+      hit = openings.find(o=>{
+        if (o.channel!==channel || now-o.at<120000 || now-o.at>=30*86400000) return false;
+        const i = o.keys.indexOf(a.key);
+        return i>=0 && o.keys[i+1]===b.key && o.keys[i+2]===c.key;
+      });
+    }
+    w.seen = new Set(keys);
+    return hit;
+  }
+
+  function breakStart(base, text, signals, fresh, unavailable, now) {
+    if (opening && (now<opening.at || now-opening.at>Math.max(2500,S.intervalMs*2))) opening = null;
+    const w = opening ??= {history:[],seen:new Set(),until:0,extraSince:null};
+    w.at = now;
+    const keys = fresh ? tokens(text) : [];
+    const program = fresh && (programLine(text) ||
+      signals.some(s=>s.source==='correction' && s.weight<0));
+    if (base.mute || program || unavailable) {
+      w.history = [];
+      w.until = 0;
+      if (fresh) w.seen = new Set(keys);
+    } else if (fresh && channel!=='Unknown') {
+      const match = repeatedOpening(w,keys,now);
+      if (match) {
+        w.match = match;
+        w.until = now+12000;
+      }
+    }
+    if (now>=w.until) w.match = null;
+    const marker = !base.mute && extraPlayerAd(State.videoRef);
+    const extra = !base.mute && (marker || now<w.until);
+    if (extra && w.extraSince===null) {
+      w.extraSince = now;
+      add(marker ? 'startPlayer' : 'startRepeat');
+    } else if (!extra && w.extraSince!==null) {
+      if (now>w.extraSince && now-w.extraSince<=3000) add('startShort');
+      w.extraSince = null;
+    }
+    return extra ? {...base,mute:true,reason:marker?'START_PLAYER':'START_REPEAT',
+      lock:marker?0:Math.ceil((w.until-now)/1000),votes:0} : base;
+  }
+
   // Prediction totals include manual holds and overrides. Keep these independent
   // of the actual audio interval that the viewer can report.
   function countShortMutes(rows, continuous, now) {
@@ -1304,6 +1478,7 @@
     predictionRun = muteRun = recentCutout = null;
   }
   function markPlayerReset(kind) {
+    opening = null;
     adWindow = null;
     shortMute = null;
     if (!muteRun) {
@@ -1373,7 +1548,7 @@
     if (durationMs<=0 || durationMs>86400000) return endPrediction('duration',now);
     if (!prior || now<prior.at || now-prior.at>3000) return endPrediction('noSample',now);
     recentCutout = {
-      playerReturn, liveMode, kind:'cutout', expected:'show', endedAt:now, durationMs, mutedMs:muteRun.mutedMs,
+      playerReturn, openingMatch:muteRun.openingMatch, liveMode, kind:'cutout', expected:'show', endedAt:now, durationMs, mutedMs:muteRun.mutedMs,
       reviewing:muteRun.reviewing, hold:false, player:muteRun.player, override:'auto',
       age:now-prior.at, modes:prior.rows,
       signals:prior.signals.map(({source,weight})=>[source,weight])
@@ -1452,6 +1627,7 @@
     if (muted) {
       if (!owned) return blockCutout('controlLost');
       muteRun.sample = sample;
+      if (sample.rows.production.reason==='START_REPEAT') muteRun.openingMatch = opening?.match;
       muteRun.reviewing = now < activeUntil;
       muteRun.player = Number(video.muted);
       muteRun.video = video;
@@ -1471,7 +1647,7 @@
     const choice = decide(score,signals,fresh,newLine,unavailable,state,threshold);
     return {choice, row:modeRecord(choice,score,threshold,state,bonus,now)};
   }
-  function shadowSample(text, signals, confidence, fresh, newLine, unavailable, automatic, playerAd, mild, oldFrame={signals,confidence}, hold15, now=Date.now(), env, seed, conservative) {
+  function shadowSample(text, signals, confidence, fresh, newLine, unavailable, automatic, playerAd, mild, oldFrame={signals,confidence}, hold15, now=Date.now(), env, seed, conservative, start) {
     if (!S.shadowMode) return;
     if (fresh) {
       lastKeys = tokens(text);
@@ -1497,6 +1673,7 @@
       rows[modes[i+1]] = i===1 && conservative ? conservative :
         candidateDecision(i,confidence,signals,fresh,newLine,unavailable,mild,now,bonus).row;
     }
+    rows.breakStart = start || rows.hold15;
     rows.production = rows[liveMode];
     const dt = now-lastSample;
     const continuous = previous && dt >= 0 && dt <= Math.max(2500, S.intervalMs*2);
@@ -1558,6 +1735,7 @@
     }
     recordSnapshot(snapshot);
     // Only future frames see this feedback. Never credit the triggering flag.
+    learnOpening(snapshot,text);
     if (wasMuted) confirmed = adWindow = null;
     if (!valid) return {...snapshot,channel};
     if (!wasMuted) confirmed = {until:at+90000, voteAt:0};
@@ -1609,7 +1787,8 @@
     if (!el) return;
     const picker = NS.panelEl.querySelector('#reportChannel');
     if (picker) picker.value = channelOverride;
-    el.textContent = 'Channel · '+channel+(channelOverride?' (manual)':' (auto)')+'\n'+
+    el.textContent = 'Channel · '+channel+(channelOverride?' (manual)':
+      channel==='TNT' && lastTnt && Date.now()-lastTnt.at>1500?' (last seen on this watch)':' (auto)')+'\n'+
       'Live · '+modeLabel(liveMode)+' · threshold '+liveThreshold()+'\n'+
       (S.shadowMode ? 'Session' : 'Off') + ' · ' + Math.round(totals.watched/1000) +
       's observed · ' + totals.matches + ' repeat hits · ' + totals.flags + ' flags\n' +
@@ -1620,6 +1799,8 @@
         (totals[holdField(name,'delayMs')]/1000).toFixed(1)+'s total delay').join('\n')+'\n' +
       'Commentary Guard · would avoid '+totals.shortAvoided+'/'+totals.shortMutes+' production mutes of 3s or less\n'+
       'Ad Evidence · '+totals.evidenceStarts+' extra mute intervals · '+totals.evidenceShort+' lasted 3s or less\n'+
+      'Break Start · '+totals.startLearned+' openings learned · '+totals.startPlayer+' extra starts from player indicators · '+
+        totals.startRepeat+' from repeats · '+totals.startShort+' lasted 3s or less\n'+
       modes.map(n=>modeLabel(n)+'   '+ Math.round(totals[n+'Muted']/1000)+'s predicted mute · '+
         Math.round(totals[n+'Diff']/1000)+'s different').join('\n') +
       '\n' + (pair ? syncMessage || 'Paired locally · pending upload' : 'Local only');
@@ -1984,7 +2165,7 @@
       _passiveFlushTimer = null;
       if (!clearing && _passiveDirty) {
         kvSet(PASSIVE_LOG_KEY, State.passiveLog);
-        kvSet(PASSIVE_META_KEY, { sessionStart: State.passiveSessionStart, version: '5.5.1' });
+        kvSet(PASSIVE_META_KEY, { sessionStart: State.passiveSessionStart, version: '5.6.0' });
         _passiveDirty = false;
       }
     }, 10000);
@@ -2005,7 +2186,7 @@
       .filter(r => r.event === 'boundary')
       .map(r => ({ type: r.type, t: r.t, trigger: r.trigger }));
     const report = {
-      version: '5.5.1',
+      version: '5.6.0',
       format: 'passive_log',
       sessionStart: new Date(State.passiveSessionStart).toISOString(),
       savedAt: new Date().toISOString(),
@@ -2023,7 +2204,7 @@
     const pad = n => String(n).padStart(2, '0');
     const d = new Date(State.passiveSessionStart);
     const n = new Date();
-    const name = `yttp_passive_${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}-${pad(n.getHours())}${pad(n.getMinutes())}_v5.5.1.json`;
+    const name = `yttp_passive_${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}-${pad(n.getHours())}${pad(n.getMinutes())}_v5.6.0.json`;
     downloadText(name, JSON.stringify(report, null, 2));
     log('Passive log auto-saved:', name, `(${State.passiveLog.length} entries)`);
   }
@@ -2308,7 +2489,7 @@
           baseline.baseMuted = true;
           if (S.tntConservative) {
             refreshChannel(true);
-            if (liveMode === 'conservative') {
+            if (liveMode !== 'hold15') {
               candidates[1].adLockUntil = State.adLockUntil;
               candidates[1].baseMuted = true;
             }
@@ -2475,18 +2656,26 @@
     const hold15 = breakHold('hold15',record,signals,newLine,t);
     // Select live audio before optional shadow sampling. The TNT decision must
     // work offline, with shadows disabled and if a diagnostic ever fails.
-    const conservative = liveMode === 'conservative' ?
+    const conservative = liveMode !== 'hold15' ?
       candidateDecision(1,confidence,signals,fresh,newLine,unavailable,allMild,t) : null;
-    const production = conservative?.row || hold15;
+    const primary = conservative?.row || hold15;
+    let start = primary;
+    if (liveMode==='breakStart' || S.shadowMode) {
+      try { start = breakStart(primary,ccText,signals,fresh,unavailable,t); }
+      catch (error) { opening = null; log('Break Start skipped',error); }
+    }
+    const production = liveMode==='breakStart' ? start : primary;
     State.currentConfidence = production.score;
     State.autoMuted = production.mute;
-    if (conservative) State.phase = conservative.choice.phase;
+    if (production!==primary) State.phase = 'commercial';
+    else if (conservative) State.phase = conservative.choice.phase;
     else if (production.mute && !base.shouldMute) State.phase = 'suspected return';
-    const automatic = conservative?.choice || (production === record ? base :
+    const automatic = production!==primary ? {shouldMute:true,reason:production.reason,phase:State.phase} :
+      conservative?.choice || (production === record ? base :
       {shouldMute:production.mute, reason:production.reason, phase:State.phase});
     let sample;
     try {
-      sample = shadowSample(ccText, signals, confidence, fresh, newLine, unavailable, base, domAdShowing, allMild, oldFrame, hold15, t, env, seed, conservative?.row);
+      sample = shadowSample(ccText, signals, confidence, fresh, newLine, unavailable, base, domAdShowing, allMild, oldFrame, hold15, t, env, seed, conservative?.row, start);
     } catch (error) { log('Shadow sample skipped',error); }
     passiveBoundaryCheck(production.score, automatic, signals);
     if (fresh && automatic.reason === 'PROGRAM_CONFIRMED') State.correctionMuteUntil=0;
@@ -2629,6 +2818,7 @@
       if (NS._lastUrl && watchKey(new URL(NS._lastUrl)) !== watchKey(new URL(location.href))) {
         unblockAt = Date.now()+5000;
         blockedChannel = channelOverride ? '' : channel;
+        lastTnt = null;
         channelOverride = '';
         setChannel('Unknown');
         nextChannelCheck = 0;
@@ -2726,7 +2916,11 @@
       return;
     }
     // The origin is local button state. Keep the existing snapshot format.
-    const {playerReturn,...snapshot} = recentCutout;
+    const {playerReturn,openingMatch,...snapshot} = recentCutout;
+    if (openingMatch) {
+      openings = openings.filter(o=>o!==openingMatch);
+      kvSet(openingKey,openings);
+    }
     snapshot.at = at;
     recentCutout = null;
     setReview(true);
@@ -2804,6 +2998,8 @@
     NS.reviewBtn.style.cssText+=';font-variant-numeric:tabular-nums;min-width:112px';
     NS.cutoutBtn=button(row1,'Missed cutout',flagMissedCutout);
     NS.cutoutBtn.style.minWidth='155px';
+    NS.channelBtn=button(row1,'Use TNT',()=>chooseChannel(channelOverride==='TNT' ? '' : 'TNT'));
+    NS.channelBtn.hidden=true;
     setInterval(updateReview,1000);
     NS.tuningBtn=button(row2,'Stop recording',stopTuningSession);
     NS.feedbackNote=document.createElement('div');
@@ -3057,7 +3253,7 @@
     const flags = State.tuningFlags;
     const mutedCount = snaps.filter(s => s.autoMuted).length;
     const report = {
-      version: '5.5.1',
+      version: '5.6.0',
       reportType: 'tuning_session',
       sessionId: 'tuning-' + new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19),
       startTime: new Date(State.tuningStartMs).toISOString(),
@@ -3101,6 +3297,7 @@
     { id:'hideCaptions', tab:'general', type:'checkbox', label:'Hide captions while detecting ads' },
     { id:'useTrueMute', tab:'general', type:'checkbox', label:'Mute ads completely (off uses 1% volume)' },
     { id:'tntConservative', tab:'general', type:'checkbox', label:'Use Conservative on TNT (+5 threshold, no 15s hold)' },
+    { id:'tntBreakStart', tab:'general', type:'checkbox', label:'Add Break Start to Conservative on TNT' },
     { id:'shadowMode', tab:'actions', type:'checkbox', label:'Compare shadow decisions and learn fingerprints locally' },
     { id:'learnCorrections', tab:'actions', type:'checkbox', label:'Use exact caption matches from my corrections' },
     { id:'keepCaptions', tab:'actions', type:'checkbox', label:'Save caption history locally' },
@@ -3286,7 +3483,7 @@
 
     panel.innerHTML = _html(`
       <div style="display:flex;align-items:center;gap:8px;padding:10px 12px;border-bottom:1px solid #333;">
-        <div style="font-weight:600;font-size:14px;">YTTV Auto-Mute v5.5.1 — Settings</div>
+        <div style="font-weight:600;font-size:14px;">YTTV Auto-Mute v5.6.0 — Settings</div>
         <div style="margin-left:auto;display:flex;gap:8px;">
           <button id="yttp-save" style="${btnS}">Save & Apply</button>
           <button id="yttp-close" style="${btnS};background:#444">Close</button>
@@ -3322,17 +3519,14 @@
     const picker = panel.querySelector('#reportChannel');
     for (const name of networks) picker.add(new Option(name,name));
     picker.value = channelOverride;
-    picker.onchange = () => {
-      channelOverride = networks.includes(picker.value) ? picker.value : '';
-      refreshChannel(true);
-      updateSummary();
-      syncShadow(true);
-    };
+    picker.onchange = () => chooseChannel(picker.value);
     panel.querySelector('#shadowTitle').onclick = () => { refreshChannel(true); updateSummary(); };
     panel.querySelector('#pairServer').onclick = pairServer;
     panel.querySelector('#syncServer').onclick = () => pair ? syncShadow(true) : pairServer();
     panel.querySelector('#forgetAds').onclick = () => {
       if (!confirm('Forget all local commercial fingerprints?')) return;
+      openings = [];
+      kvSet(openingKey,[]);
       library.clear(); dirty = true; saveLibrary(); resetShadow(true); updateSummary();
     };
     // Action buttons
@@ -3359,7 +3553,7 @@
       r.readAsText(f);
     };
     panel.querySelector('#refreshDetection').onclick = () => {
-      const USER_PREFS = ['startMuted','tntConservative','shadowMode','learnCorrections','keepCaptions','useTrueMute','debug','showTuningUI','hideCaptions','showHUD','hudAutoOnMute','showConfidenceMeter','showHudSlider','confidenceMeterStyle','confidenceThreshold','hudAutoDelayMs','hudFadeMs','hudSlidePx','captionLogLimit','volumeRampMs','passiveLogging'];
+      const USER_PREFS = ['startMuted','tntConservative','tntBreakStart','shadowMode','learnCorrections','keepCaptions','useTrueMute','debug','showTuningUI','hideCaptions','showHUD','hudAutoOnMute','showConfidenceMeter','showHudSlider','confidenceMeterStyle','confidenceThreshold','hudAutoDelayMs','hudFadeMs','hudSlidePx','captionLogLimit','volumeRampMs','passiveLogging'];
       const preserved = {};
       USER_PREFS.forEach(k => { if (k in S) preserved[k] = S[k]; });
       S = { ...DEFAULTS, ...preserved };
@@ -3453,7 +3647,7 @@
       State.passiveSessionStart = Date.now();
       State.passiveLog = [];
     }
-    passiveEvent('session_start', { version: '5.5.1', url: location.href });
+    passiveEvent('session_start', { version: '5.6.0', url: location.href });
     schedulePassiveFlush();
   }
   startPassiveSaveTimer();
@@ -3470,9 +3664,9 @@
     if (S.passiveLogging) {
       passiveEvent('session_end');
       kvSet(PASSIVE_LOG_KEY, State.passiveLog);
-      kvSet(PASSIVE_META_KEY, { sessionStart: State.passiveSessionStart, version: '5.5.1' });
+      kvSet(PASSIVE_META_KEY, { sessionStart: State.passiveSessionStart, version: '5.6.0' });
       passiveAutoSave();
     }
   });
-  log('Booted v5.5.1',{signals:SignalCollector.signals.length,phraseCategories:Object.keys(PhraseIndex.lists).length,confidenceThreshold:S.confidenceThreshold,hideCaptions:S.hideCaptions,confidenceMeter:S.showConfidenceMeter,hudSlider:S.showHudSlider});
+  log('Booted v5.6.0',{signals:SignalCollector.signals.length,phraseCategories:Object.keys(PhraseIndex.lists).length,confidenceThreshold:S.confidenceThreshold,hideCaptions:S.hideCaptions,confidenceMeter:S.showConfidenceMeter,hudSlider:S.showHudSlider});
 })();

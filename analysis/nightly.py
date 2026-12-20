@@ -63,6 +63,9 @@ FIELDS55 = FIELDS548 + ['tntLive'] + ['hold15'+k for k in MODE_SUFFIXES]
 MODES551 = MODES55 + ['adEvidence']
 EVIDENCE_FIELDS = ['evidenceStarts','evidenceShort'] + ['adEvidence'+k for k in MODE_SUFFIXES]
 FIELDS551 = FIELDS55 + EVIDENCE_FIELDS
+MODES56 = MODES551 + ['breakStart']
+START_FIELDS = ['startLive','startLearned','startPlayer','startRepeat','startShort'] + ['breakStart'+k for k in MODE_SUFFIXES]
+FIELDS56 = FIELDS551 + START_FIELDS
 CUTOUT_REASONS = {
     'manualHold': 'Manual mute was active',
     'automationOff': 'Automation was paused',
@@ -107,7 +110,13 @@ EVIDENCE_REASONS = {
     'AD_PAIR': 'Offer or contact details plus another sales cue within 8 seconds',
 }
 LABELS['adEvidence'] = 'Ad Evidence'
+LABELS['breakStart'] = 'Break Start'
+START_REASONS = {
+    'START_PLAYER': 'Player interruption or visible ad controls',
+    'START_REPEAT': 'Opening matched an earlier ad flag on this channel',
+}
 REASONS = {
+    **START_REASONS,
     **EVIDENCE_REASONS,
     **SPORTS_REASONS,
     'COMMENTARY_GAP': 'Live commentary, ignoring caption loss alone for up to 10 seconds',
@@ -145,7 +154,7 @@ def validate_snapshot(s, stamp, channel='Unknown'):
     fields = set('at kind expected reviewing hold player override age modes signals'.split())
     if isinstance(s, dict) and 'liveMode' in s:
         fields.add('liveMode')
-        if s['liveMode'] not in ('conservative','hold15') or (s['liveMode']=='conservative' and channel!='TNT'):
+        if s['liveMode'] not in ('conservative','hold15','breakStart') or (s['liveMode']!='hold15' and channel!='TNT'):
             raise ValueError()
     if cutout:
         fields.update(('endedAt', 'durationMs', 'mutedMs'))
@@ -165,7 +174,7 @@ def validate_snapshot(s, stamp, channel='Unknown'):
         if (s['expected'] != 'show' or s['hold'] or s['override'] != 'auto' or s['player'] == -1 or
                 not number(s['endedAt'], s['at']-60000, s['at']) or
                 not number(s['durationMs'], 1, 86400000) or not 0 <= s['age'] <= s['durationMs'] or
-                set(s['modes']) not in (set(MODES543),set(MODES55),set(MODES551)) or not isinstance(ms, dict) or set(ms) != set(s['modes']) or
+                set(s['modes']) not in (set(MODES543),set(MODES55),set(MODES551),set(MODES56)) or not isinstance(ms, dict) or set(ms) != set(s['modes']) or
                 any(not number(v, 0, s['durationMs']) for v in ms.values()) or
                 ms['production'] != s['durationMs']):
             raise ValueError()
@@ -175,10 +184,15 @@ def validate_snapshot(s, stamp, channel='Unknown'):
         return
     if 'liveMode' in s:
         live = s['liveMode']
-        if (set(s['modes']) not in (set(MODES55),set(MODES551)) or s['modes']['production'] != s['modes'][live] or
-                (cutout and (ms['production'] != ms[live] or ms.get('adEvidence',ms['production']) != ms['production']))):
+        if (set(s['modes']) not in (set(MODES55),set(MODES551),set(MODES56)) or live not in s['modes'] or
+                s['modes']['production'] != s['modes'][live] or
+                (cutout and any(ms[n] != ms['production'] for n in (live,'adEvidence','breakStart') if n in ms))):
             raise ValueError()
     elif set(s['modes']) not in (set(MODES), set(ALL_MODES), set(MODES52), set(MODES53), set(MODES541), set(MODES542), set(MODES543)):
+        raise ValueError()
+    live_row = s['modes']['production']
+    base = s['modes']['conservative'] if s.get('liveMode')=='breakStart' else live_row
+    if any(not isinstance(row,dict) or 'mute' not in row for row in (base,live_row)):
         raise ValueError()
     for name, m in s['modes'].items():
         if (not isinstance(m, dict) or set(m) != set('mute score threshold reason bonus lock votes'.split()) or
@@ -205,8 +219,18 @@ def validate_snapshot(s, stamp, channel='Unknown'):
         if m['reason'] == 'CONFIRMED_BREAK' and (
                 name != 'confirmedBreak' or not m['mute'] or not 1 <= m['lock'] <= 90 or m['votes'] > 1):
             raise ValueError()
+        if name == 'breakStart' and m != base:
+            if (base['mute'] or m['reason'] not in START_REASONS or
+                    (m['reason']=='START_PLAYER' and m['lock']!=0) or
+                    (m['reason']=='START_REPEAT' and (channel=='Unknown' or not 1<=m['lock']<=12)) or
+                    m != dict(base,mute=True,reason=m['reason'],lock=m['lock'],votes=0)):
+                raise ValueError()
+        elif m['reason'] in START_REASONS:
+            # Ad Evidence and Confirmed Break can inherit a live start unchanged.
+            if (s.get('liveMode')!='breakStart' or name not in ('production','adEvidence','confirmedBreak') or
+                    m != live_row):
+                raise ValueError()
         if m['reason'] in EVIDENCE_REASONS:
-            live_row = s['modes']['production']
             if (name != 'adEvidence' or live_row['mute'] or not 1 <= m['lock'] <= 12 or
                     m != dict(live_row,mute=True,reason=m['reason'],lock=m['lock'],votes=0)):
                 raise ValueError()
@@ -243,7 +267,9 @@ def flag_lines(s):
     for mode in s['modes']:
         m = s['modes'][mode]
         duration = f" {s['mutedMs'][mode]/1000:.3f} |" if cutout else ''
-        if mode == 'production' and s.get('liveMode') == 'conservative':
+        if mode == 'production' and s.get('liveMode') == 'breakStart':
+            mode = 'Production (TNT Break Start)'
+        elif mode == 'production' and s.get('liveMode') == 'conservative':
             mode = 'Production (TNT Conservative)'
         elif mode == 'production' and 'legacy520' in s['modes']:
             mode = 'Production (15s)'
@@ -350,7 +376,8 @@ def accept(data, address=None):
             set(FIELDS + STATUS_FIELDS + ACTIVITY_FIELDS + HOLD_FIELDS + FIELDS547),
             set(FIELDS + STATUS_FIELDS + ACTIVITY_FIELDS + HOLD_FIELDS + FIELDS548),
             set(FIELDS + STATUS_FIELDS + ACTIVITY_FIELDS + HOLD_FIELDS + FIELDS55),
-            set(FIELDS + STATUS_FIELDS + ACTIVITY_FIELDS + HOLD_FIELDS + FIELDS551)):
+            set(FIELDS + STATUS_FIELDS + ACTIVITY_FIELDS + HOLD_FIELDS + FIELDS551),
+            set(FIELDS + STATUS_FIELDS + ACTIVITY_FIELDS + HOLD_FIELDS + FIELDS56)):
         raise ValueError()
     skips = counts.pop('cutoutSkips', [])
     if 'cutoutResumes' in counts:
@@ -381,7 +408,7 @@ def accept(data, address=None):
     modes = MODES52 if 'legacy516Muted' in counts else ALL_MODES if 'bridged' in counts else MODES
     if 'legacy520Muted' in counts:
         if 'commentaryGuardMuted' in counts:
-            modes = MODES551 if 'adEvidenceMuted' in counts else MODES55 if 'tntLive' in counts else MODES543
+            modes = MODES56 if 'startLive' in counts else MODES551 if 'adEvidenceMuted' in counts else MODES55 if 'tntLive' in counts else MODES543
             if not counts['shortAvoided'] <= counts['shortMutes'] <= counts['productionChanges']:
                 raise ValueError()
         elif 'adaptiveSportsMuted' in counts:
@@ -392,6 +419,11 @@ def accept(data, address=None):
             if counts['tntLive'] not in (0,1) or (counts['tntLive'] and channel != 'TNT'):
                 raise ValueError()
             live = 'conservative' if counts['tntLive'] else 'hold15'
+            if 'startLive' in counts:
+                if counts['startLive'] not in (0,1) or counts['startLive']>counts['tntLive'] or counts['startLearned']>counts['flags']:
+                    raise ValueError()
+                if counts['startLive']:
+                    live = 'breakStart'
             if (counts['productionDiff'] or counts['productionActiveDiff'] or
                     any(counts['production'+k] != counts[live+k] for k in MODE_SUFFIXES)):
                 raise ValueError()
@@ -405,6 +437,12 @@ def accept(data, address=None):
                 raise ValueError()
             if 'adEvidence' in modes and counts['adEvidence'+muted] != prod + counts['adEvidence'+diff]:
                 raise ValueError()
+            if 'breakStart' in modes:
+                # The overlay can only add time. On TNT live, Conservative is its baseline.
+                baseline = 'conservative' if counts['startLive'] else 'production'
+                delta = 'conservative' if counts['startLive'] else 'breakStart'
+                if counts['breakStart'+muted] != counts[baseline+muted] + counts[delta+diff]:
+                    raise ValueError()
             if counts['legacy520'+muted] > counts['breakHold'+muted]:
                 raise ValueError()
             if counts.get('tntLive'):
@@ -545,7 +583,8 @@ def report(now=None):
 
 def summarize(batches, snapshots, skips=()):
     totals = dict.fromkeys(FIELDS + STATUS_FIELDS + ACTIVITY_FIELDS + HOLD_FIELDS + FIELDS52 +
-                           FIELDS546 + EVIDENCE_FIELDS + ['cutoutResumes','cutoutSkipped','cutoutPlayerReturns','tntLive'], 0)
+                           FIELDS546 + EVIDENCE_FIELDS + START_FIELDS + ['cutoutResumes','cutoutSkipped','cutoutPlayerReturns','tntLive'], 0)
+    start_live, start_off, start_standard = [dict.fromkeys(totals,0) for _ in range(3)]
     tnt_evidence = dict.fromkeys(totals, 0)
     standard_evidence = dict.fromkeys(totals, 0)
     tnt = dict.fromkeys(totals, 0)
@@ -570,7 +609,10 @@ def summarize(batches, snapshots, skips=()):
             latest = counts
         for field, value in counts.items():
             totals[field] += value
-            if 'adEvidenceMuted' in counts:
+            if 'startLive' in counts:
+                group = start_live if counts['startLive'] else start_off if counts['tntLive'] else start_standard
+                group[field] += value
+            elif 'adEvidenceMuted' in counts:
                 group = tnt_evidence if counts['tntLive'] else standard_evidence
                 group[field] += value
             elif 'tntLive' in counts:
@@ -640,7 +682,10 @@ def summarize(batches, snapshots, skips=()):
                                       ('v5.4.3',guarded,MODES543), ('v5.5 · Break Hold 15s live',standard,MODES55),
                                       ('v5.5 · TNT Conservative live',tnt,MODES55),
                                       ('v5.5.1 · Break Hold 15s live',standard_evidence,MODES551),
-                                      ('v5.5.1 · TNT Conservative live',tnt_evidence,MODES551)]:
+                                      ('v5.5.1 · TNT Conservative live',tnt_evidence,MODES551),
+                                      ('v5.6.0 · Break Hold 15s live',start_standard,MODES56),
+                                      ('v5.6.0 · TNT Conservative live',start_off,MODES56),
+                                      ('v5.6.0 · TNT Break Start live',start_live,MODES56)]:
         if not (data['watched'] or data['flags']):
             continue
         out.extend(['', f'## {version} comparison', '',
@@ -649,11 +694,19 @@ def summarize(batches, snapshots, skips=()):
                     '|---|---:|---:|---:|---:|---:|'])
         for m in mode_names:
             label = 'Production (15s)' if m == 'production' and 'legacy520' in mode_names else LABELS.get(m,m)
-            if m == 'production' and (data is tnt or data is tnt_evidence):
+            if m == 'production' and data is start_live:
+                label = 'Production (TNT Break Start)'
+            elif m == 'production' and (data is tnt or data is tnt_evidence or data is start_off):
                 label = 'Production (TNT Conservative)'
             matched = f"{data[m+'Correct']}/{data['flags']}" if data['flags'] else 'None labeled'
             out.append(f"| {label} | {data[m+'Muted']/1000:.1f} | {data[m+'Diff']/1000:.1f} | "
                        f"{data[m+'ActiveDiff']/1000:.1f} | {data[m+'Changes']} | {matched} |")
+        if 'breakStart' in mode_names:
+            extra = data['conservativeDiff' if data is start_live else 'breakStartDiff']
+            out.extend(['', f"Break Start added {extra/1000:.1f}s of predicted mute time. "
+                        f"Player indicators started {data['startPlayer']} extra intervals and repeated openings started {data['startRepeat']}. "
+                        f"{data['startShort']} ended within 3 seconds. Learned {data['startLearned']} openings from flags.",
+                        'The predictions exclude audio overrides. Only flags identify what was playing.'])
         if 'adEvidence' in mode_names:
             out.extend(['', f"Ad Evidence predicted {data['adEvidenceDiff']/1000:.1f}s of extra mute time. "
                         f"{data['evidenceStarts']} extra intervals started and {data['evidenceShort']} ended within 3 seconds.",

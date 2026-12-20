@@ -876,7 +876,7 @@ test('Commentary Guard skips short caption-loss locks without changing productio
     p.gap(duration);
     assert.equal(p.video.muted,true);
     const snap=p.w.api.shadowFlag('',true,true);
-    assert.equal(Object.keys(snap.modes).length,13);
+    assert.equal(Object.keys(snap.modes).length,14);
     assert.equal(snap.modes.production.mute,true);
     assert.equal(snap.modes.commentaryGuard.mute,false);
     assert.equal(snap.modes.commentaryGuard.reason,'COMMENTARY_GAP');
@@ -1128,7 +1128,7 @@ test('Missed cutout scores the last muted frame after commentary returns without
   assert.equal(snap.modes.production.mute,true);
   assert.equal(snap.modes.commentaryGuard.reason,'COMMENTARY_GAP');
   assert.equal(snap.signals[0][0],'captionLoss');
-  assert.equal(Object.keys(snap.modes).length,13);
+  assert.equal(Object.keys(snap.modes).length,14);
   assert.ok(!JSON.stringify(entry).includes('private'));
   assert.deepEqual([p.video.muted,p.video.volume,p.s.adLockUntil,p.s.manualOverrideUntil,p.s.correctionMuteUntil,
     ...p.w.api.predictions,...p.w.api.library.keys()],before);
@@ -1282,6 +1282,181 @@ function cutoutPlayer(t,options={},initial={}) {
   return {...p,advance,replace,container,summaries};
 }
 
+test('Break Start handles ad controls on TNT, skips unrelated UI and keeps Conservative independent',async t=>{
+  const p=cutoutPlayer(t,{volumeRampMs:0});
+  const node=p.d.createElement('button');
+  node.className='ytp-skip-ad-button';
+  node.setAttribute('aria-label','Skip ad');
+  node.getClientRects=()=>[{}];
+  p.d.body.append(node);
+  p.advance('ordinary commentary');
+  assert.equal(p.video.muted,false);
+  p.cc.append(node);
+  p.advance();
+  assert.equal(p.video.muted,false);
+  p.container.append(node);
+  node.style.opacity='0';
+  p.advance();
+  assert.equal(p.video.muted,false);
+  node.style.opacity='1';
+  node.setAttribute('aria-label','More info');
+  p.advance();
+  assert.equal(p.video.muted,false);
+  node.setAttribute('aria-label','Skip ad');
+  p.advance();
+  assert.equal(p.video.muted,true);
+  assert.equal(p.w.api.predictions[2],false);
+  node.hidden=true;
+  p.advance();
+  assert.equal(p.video.muted,false);
+  assert.equal(p.ui.cutoutBtn.disabled,false);
+  p.ui.cutoutBtn.click();
+  const f=p.saved.yttp_feedback_log.at(-1).snapshot;
+  assert.equal(f.liveMode,'breakStart');
+  assert.equal(f.modes.production.reason,'START_PLAYER');
+  assert.equal(f.mutedMs.breakStart,1000);
+  assert.equal(f.mutedMs.conservative,0);
+  const metrics=(await p.summaries()).at(-1).metrics;
+  assert.equal(metrics.startLive,1);
+  assert.equal(metrics.startPlayer,1);
+  assert.equal(metrics.startShort,1);
+  assert.equal(metrics.conservativeDiff,1000);
+  assert.equal(metrics.breakStartDiff,0);
+});
+
+test('Break Start runs live offline on TNT only and the switch restores Conservative immediately',async t=>{
+  for(const shadowMode of [true,false]){
+    const p=cutoutPlayer(t,{shadowMode,volumeRampMs:0});
+    p.container.classList.add('ad-interrupting');
+    p.advance('ordinary words');
+    assert.equal(p.video.muted,true);
+    p.ui.settingsBtn.click();
+    const checkbox=p.d.querySelector('#tntBreakStart');
+    assert.equal(checkbox.checked,true);
+    checkbox.click();
+    p.d.querySelector('#yttp-save').click();
+    assert.equal(p.video.muted,false);
+    p.advance();
+    if(shadowMode){
+      const f=p.w.api.shadowFlag('',false,true);
+      assert.equal(f.liveMode,'conservative');
+      assert.equal(f.modes.breakStart.reason,'START_PLAYER');
+      const modes=(await p.summaries()).filter(r=>r.channel==='TNT').map(r=>r.metrics.startLive);
+      assert.deepEqual([...new Set(modes)],[1,0]);
+      assert.equal(modes.at(-1),0);
+    }
+  }
+  for(const channel of ['ABC','CNBC','Unknown','TNT']){
+    const p=cutoutPlayer(t,{tntConservative:channel!=='TNT'});
+    p.container.dataset.networkName=channel;
+    p.container.classList.add('ad-interrupting');
+    p.advance();
+    assert.equal(p.video.muted,false,channel);
+    assert.equal(p.w.api.predictions[13],true);
+  }
+});
+
+test('a missing TNT label survives the same break only, with no inference across watches or conflicts',t=>{
+  for(const event of ['expire','conflict','route','switch','player']){
+    const p=cutoutPlayer(t);
+    delete p.container.dataset.networkName;
+    p.advance('ordinary words',120000);
+    assert.equal(p.w.api.shadowFlag('',false,true).liveMode,'breakStart');
+    if(event==='conflict'){
+      p.container.dataset.networkName='TNT';
+      p.video.dataset.networkName='ABC';
+    }
+    if(event==='route')p.w.history.pushState({},'', '/watch/next');
+    if(event==='switch')p.container.dataset.networkName='CNBC';
+    if(event==='player')p.container.replaceWith(p.container.cloneNode(true));
+    p.advance('',event==='expire'?480001:1200);
+    const f=p.w.api.shadowFlag('',false,true);
+    assert.equal(f.channel,event==='switch'?'CNBC':'Unknown',event);
+    assert.equal(f.liveMode,'hold15');
+  }
+});
+
+test('Use TNT restores the detector immediately on an unidentified watch and unpins on navigation',t=>{
+  const p=player(t,{showTuningUI:true,volumeRampMs:0});
+  p.video.parentElement.classList.add('ad-interrupting');
+  p.step('ordinary words');
+  assert.equal(p.video.muted,false);
+  assert.equal(p.ui.channelBtn.hidden,false);
+  p.ui.channelBtn.click();
+  assert.equal(p.video.muted,true);
+  assert.equal(p.ui.channelBtn.textContent,'Unpin TNT');
+  p.ui.channelBtn.click();
+  assert.equal(p.video.muted,false);
+  p.ui.channelBtn.click();
+  p.w.history.pushState({},'', '/watch/next');
+  p.step('other words');
+  assert.equal(p.video.muted,false);
+  assert.equal(p.ui.channelBtn.textContent,'Use TNT');
+});
+
+const openingLine='several little green birds landed beside the wooden garden fence';
+test('a missed opening is learned after scoring, never self-credited and only matched on its own channel',async t=>{
+  const p=cutoutPlayer(t,{captionWindowSize:1,volumeRampMs:0});
+  p.advance(openingLine);
+  p.advance('ordinary words');
+  p.ui.softFlagBtn.click();
+  assert.equal(p.saved.yttp_feedback_log.at(-1).snapshot.modes.breakStart.mute,false);
+  assert.equal(p.w.api.totals.startLearned,1);
+  assert.equal(p.w.api.totals.breakStartCorrect,0);
+  p.advance(openingLine);
+  assert.equal(p.video.muted,false);
+  p.advance('other words',121000);
+  p.container.dataset.networkName='ABC';
+  p.advance(openingLine);
+  assert.equal(p.w.api.predictions[13],false);
+  p.container.dataset.networkName='TNT';
+  p.advance('other words');
+  p.advance(openingLine);
+  assert.equal(p.video.muted,true);
+  assert.equal(p.w.api.predictions[2],false);
+  for(let i=1;i<=12;i++){
+    p.advance();
+    assert.equal(p.video.muted,i<12);
+  }
+  p.advance('other words');
+  p.advance(openingLine);
+  assert.equal(p.video.muted,true);
+  p.advance('third and 7');
+  assert.equal(p.video.muted,false);
+  p.ui.cutoutBtn.click();
+  assert.equal(p.saved.yttp_feedback_log.at(-1).snapshot.modes.production.reason,'START_REPEAT');
+  assert.equal(p.saved.yttv_openings_1.length,0);
+  p.advance(openingLine);
+  assert.equal(p.video.muted,false);
+  await p.summaries();
+  const sent=JSON.stringify(p.saved.yttv_outbox_1);
+  assert.ok(!sent.includes('openingMatch') && !sent.includes('wooden'));
+  assert.equal(p.w.api.totals.startRepeat,2);
+});
+
+test('only recent unambiguous local TNT misses seed Break Start once and Forget removes them',t=>{
+  const p=cutoutPlayer(t,{captionWindowSize:1});
+  p.advance(openingLine);
+  p.ui.flagBtn.click();
+  const storage={yttp_feedback_log:p.saved.yttp_feedback_log,yttv_fingerprints_1:p.saved.yttv_fingerprints_1};
+  // Each new mock browser starts at 100000 ms.
+  storage.yttp_feedback_log[0].snapshot.at=95000;
+  function load(saved){
+    const q=player(t,{volumeRampMs:0},{},false,saved);
+    q.video.parentElement.dataset.networkName='TNT';
+    q.step('ordinary words',4000);
+    q.step(openingLine,125000);
+    return q;
+  }
+  const q=load(storage);
+  assert.equal(q.video.muted,true);
+  assert.equal(q.w.api.totals.startRepeat,1);
+  q.ui.settingsBtn.click();
+  q.w.confirm=()=>true;
+  q.d.querySelector('#forgetAds').click();
+  assert.equal(load(storage).video.muted,false);
+});
+
 test('TNT uses the existing Conservative decision at 70 and keeps the original 65 detector in shadow',async t=>{
   const p=cutoutPlayer(t,{captionWindowSize:1,showHUD:true});
   p.cc.style.bottom='10px';
@@ -1291,7 +1466,7 @@ test('TNT uses the existing Conservative decision at 70 and keeps the original 6
   assert.equal(p.s.autoMuted,false);
   assert.match(p.ui.hudEl.textContent,/68\/70/);
   const f=p.w.api.shadowFlag('',false,true);
-  assert.equal(f.liveMode,'conservative');
+  assert.equal(f.liveMode,'breakStart');
   assert.equal(f.modes.production.score,68);
   assert.equal(f.modes.production.threshold,70);
   assert.deepEqual(f.modes.production,f.modes.conservative);
@@ -1313,7 +1488,7 @@ test('TNT uses the existing Conservative decision at 70 and keeps the original 6
   assert.equal(m.hold15Correct,1);
   assert.equal(m.productionCorrect,0);
   p.ui.settingsBtn.click();
-  assert.match(p.d.querySelector('#shadowStats').textContent,/Live · Conservative · threshold 70/);
+  assert.match(p.d.querySelector('#shadowStats').textContent,/Live · Break Start · threshold 70/);
 });
 
 test('TNT setting defaults on, survives saves, and splits the same watch into separate live comparisons',async t=>{
@@ -1364,7 +1539,7 @@ test('only identified TNT skips the hold, including without reporting, with manu
     if(shadowMode){
       const f=p.w.api.shadowFlag('',p.s.autoMuted,true);
       assert.equal(f.modes.production.threshold,channel==='TNT'?65:60);
-      assert.equal(f.liveMode,channel==='TNT'?'conservative':'hold15');
+      assert.equal(f.liveMode,channel==='TNT'?'breakStart':'hold15');
     } else assert.equal(p.w.api.totals.watched,0);
     p.ui.muteBtn.click();
     p.step('and we are back');
@@ -1379,7 +1554,7 @@ test('TNT ad corrections survive UI saves and native controls still take priorit
   const p=cutoutPlayer(t,{volumeRampMs:0});
   p.ui.flagBtn.click();
   assert.equal(p.video.muted,true);
-  assert.equal(p.saved.yttp_feedback_log[0].snapshot.liveMode,'conservative');
+  assert.equal(p.saved.yttp_feedback_log[0].snapshot.liveMode,'breakStart');
   p.ui.settingsBtn.click();
   p.d.querySelector('#showHUD').click();
   p.d.querySelector('#yttp-save').click();
@@ -1396,7 +1571,7 @@ test('TNT ad corrections survive UI saves and native controls still take priorit
 });
 
 test('Ad Evidence bridges commercial dialogue on TNT without changing Conservative or creating player cutouts',async t=>{
-  const p=cutoutPlayer(t,{captionWindowSize:1});
+  const p=cutoutPlayer(t,{captionWindowSize:1,tntBreakStart:false});
   p.advance('the Verizon network');
   assert.equal(p.w.api.predictions[12],false);
   p.advance('details at example.com');
@@ -1688,7 +1863,7 @@ test('both TNT durations survive brief same-channel seek events and player repla
     assert.equal(f.durationMs,actual);
     assert.equal(f.mutedMs.production,actual);
     assert.equal(f.mutedMs.hold15,actual);
-    assert.equal(f.liveMode,tntConservative ? 'conservative' : 'hold15');
+    assert.equal(f.liveMode,tntConservative ? 'breakStart' : 'hold15');
     assert.deepEqual(f.modes.production,f.modes[f.liveMode]);
     assert.equal(f.mutedMs.legacy520,duration-delay);
     assert.equal(f.channel,'TNT');
@@ -1732,7 +1907,7 @@ test('skip diagnostics retain the precise cause without enabling a second report
       {muted:reason==='nativeMuted',volume:reason==='zeroVolume'?0:.4});
     if(reason==='unmuteOverride')p.s.manualOverrideUntil=200000;
     p.advance('back after this');
-    if(reason==='unknownChannel')delete p.container.dataset.networkName;
+    if(reason==='unknownChannel')p.video.dataset.networkName='ABC';
     if(reason==='channelChanged')p.container.dataset.networkName='ABC';
     if(reason==='watchChanged')p.w.history.pushState({},'', '/watch/different');
     if(reason==='playerUnmuted'){

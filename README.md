@@ -8,13 +8,22 @@
 
 A Tampermonkey/Greasemonkey userscript that automatically mutes advertisements on YouTube TV using signal-aggregation confidence scoring.
 
-## Live detection (v5.5.1)
+## Live detection (v5.6.0)
 
-TNT now uses **Conservative** by default. It adds five points to the saved threshold (65 becomes 70, capped at 100) and skips the extra 15-second wait. This can reduce interruptions during commentary and let more ads through. The player ad marker, ad locks, corrections and manual speaker hold still work. CNBC, all other channels and Unknown continue to use **Break Hold 15s**. The channel selected for this watch also controls this choice.
+TNT uses **Break Start** on top of **Conservative** by default. Conservative adds five points to the saved threshold (65 becomes 70, capped at 100) and skips the extra 15-second wait. Leave your usual threshold in place. CNBC, other channels and unidentified watches still use **Break Hold 15s**. Manual mute and audio overrides take priority.
 
-To switch back, clear **Settings → General → Use Conservative on TNT** and save. Keep the usual base threshold. The live detector works with or without shadow testing. **Tuning → Shadow results and overnight reports** shows the identified channel, live mode and effective threshold.
+If you are watching TNT and the tuning controls show **Use TNT**, click it to identify the current watch. **Unpin TNT** restores automatic detection. The selection also clears on a new watch or reload. When Break Start is enabled, the same player on the same watch can retain its last confirmed TNT label through up to ten minutes of missing metadata. A conflicting channel, a different watch or a new player container ends the fallback.
 
-Update the collector before installing v5.5.1. With shadows enabled, Production records the live decision, and both Conservative and Break Hold 15s have their own rows. The live mode will match one of these rows. Each encrypted summary identifies TNT Conservative with `tntLive`. Each new flag identifies its detector with `liveMode`. Reports separate the two live modes, including when the switch changes during playback. Existing pairing and older reports remain compatible.
+To return to Conservative alone, clear **Settings → General → Add Break Start to Conservative on TNT** and save. Clearing **Use Conservative on TNT** disables both TNT features and restores Break Hold 15s. The live detector works without the server. **Tuning → Shadow results and overnight reports** shows the identified channel, live mode and effective threshold.
+
+### How Break Start works
+
+- It mutes while the current player signals an ad interruption or shows a recognized ad control such as **Skip ad**. It ignores ordinary captions and hidden controls.
+- After a missed ad, click **Mute ad** to correct playback or **Flag only** to leave audio alone. With shadow testing enabled, it saves up to eight seconds of recent caption fingerprints after scoring the flag. On first upgrade it can also use the flagged caption from the last day's identified TNT misses if the local fingerprints still carry an ad label.
+- A repeat requires three distinct six-word fragments from one prior flag in the same order within four seconds, on the same channel, at least two minutes later. A match can add up to 12 seconds of mute time. Specific program cues can end it earlier. Conservative continues independently. A new ad without a player cue or matching captions can still get through.
+- Up to 128 openings are kept locally for matching for 30 days. **Forget fingerprints** clears them. A show correction or a **Missed cutout** report can retire an incorrect match. Captions and fingerprints stay on the device.
+
+Update the collector before installing v5.6.0. Pairing stays in place. With shadow testing enabled, encrypted summaries distinguish the TNT base detector (`tntLive`) and Break Start playback (`startLive`). Flags record `liveMode` and predictions before feedback. Reports compare the same uploads and show extra starts from player indicators and repeats, extra mute time, and intervals ending within three seconds. When Break Start is live, compare it with Conservative. Elsewhere Break Start runs in shadow. Predictions alone cannot establish how many ads were caught.
 
 ## Shadow testing and overnight reports
 
