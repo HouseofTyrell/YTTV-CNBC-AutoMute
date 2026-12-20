@@ -394,6 +394,29 @@ class Nightly(unittest.TestCase):
             self.assertIn('Player released',data)
             self.assertNotIn('Playback position jumped',data)
 
+    def test_player_return_can_be_reported_before_the_detector_releases(self):
+        self.metrics = dict.fromkeys(nightly.FIELDS + nightly.STATUS_FIELDS + nightly.ACTIVITY_FIELDS +
+                                     nightly.HOLD_FIELDS + nightly.FIELDS548, 0)
+        self.metrics.update(cutoutSkips=[], cutoutReady=1, cutoutOffers=1, cutoutPlayerReturns=1)
+        for bad in [dict(cutoutPlayerReturns=2),dict(cutoutPlayerReturns=True),dict(cutoutOffers=2),
+                    dict(cutoutPlayerReturns=-1),dict(cutoutPlayerReturns=0)]:
+            with patch.dict(self.metrics,bad), self.assertRaises(ValueError):
+                nightly.accept(self.packet())
+        nightly.accept(self.packet())
+        nightly.accept(self.packet())
+        with sqlite3.connect(nightly.ROOT/'stats.sqlite') as db:
+            rows = [json.loads(m) for m, in db.execute('SELECT metrics FROM batches')]
+        self.assertEqual(len(rows),1)
+        self.assertEqual(rows[0]['productionChanges'],0)
+        self.assertEqual(rows[0]['flags'],0)
+        previous = dict(rows[0],watched=60000,productionChanges=1)
+        del previous['cutoutPlayerReturns']
+        self.assertNotIn('player restored audio', '\n'.join(nightly.summarize([previous],[])))
+        out = '\n'.join(nightly.summarize([previous]+rows,[]))
+        self.assertIn('v5.4.6 or later · 2',out)
+        self.assertIn('player restored audio 1 (included above)',out)
+        self.assertIn('Flags 0',out)
+
     def test_cutout_reasons_are_bounded_and_allowlisted(self):
         self.metrics.update(dict.fromkeys(nightly.STATUS_FIELDS + nightly.ACTIVITY_FIELDS +
                                           nightly.HOLD_FIELDS + nightly.FIELDS547, 0))

@@ -56,6 +56,7 @@ FIELDS543 = FIELDS542 + ['shortMutes', 'shortAvoided'] + ['commentaryGuard'+suff
                         ('Muted','Diff','Changes','Correct','ActiveMuted','ActiveDiff')]
 FIELDS546 = FIELDS543 + ['cutoutOffers', 'cutoutReady']
 FIELDS547 = FIELDS546 + ['cutoutResumes', 'cutoutSkips']
+FIELDS548 = FIELDS547 + ['cutoutPlayerReturns']
 CUTOUT_REASONS = {
     'manualHold': 'Manual mute was active',
     'automationOff': 'Automation was paused',
@@ -314,7 +315,8 @@ def accept(data, address=None):
             set(FIELDS + STATUS_FIELDS + ACTIVITY_FIELDS + HOLD_FIELDS + FIELDS542),
             set(FIELDS + STATUS_FIELDS + ACTIVITY_FIELDS + HOLD_FIELDS + FIELDS543),
             set(FIELDS + STATUS_FIELDS + ACTIVITY_FIELDS + HOLD_FIELDS + FIELDS546),
-            set(FIELDS + STATUS_FIELDS + ACTIVITY_FIELDS + HOLD_FIELDS + FIELDS547)):
+            set(FIELDS + STATUS_FIELDS + ACTIVITY_FIELDS + HOLD_FIELDS + FIELDS547),
+            set(FIELDS + STATUS_FIELDS + ACTIVITY_FIELDS + HOLD_FIELDS + FIELDS548)):
         raise ValueError()
     skips = counts.pop('cutoutSkips', [])
     if 'cutoutResumes' in counts:
@@ -337,9 +339,11 @@ def accept(data, address=None):
                 counts['manualMs'] > counts['watched'] or counts['manualFlags'] > counts['flags'] or
                 counts['corrections'] + counts['softFlags'] != counts['flags']):
             raise ValueError()
-    if 'cutoutReady' in counts and (counts['cutoutReady'] not in (0,1) or
-                                    counts['cutoutOffers'] > counts['productionChanges'] + counts.get('cutoutResumes',0)):
-        raise ValueError()
+    if 'cutoutReady' in counts:
+        # Player releases can precede a detector transition by a whole upload.
+        ordinary = counts['cutoutOffers'] - counts.get('cutoutPlayerReturns', 0)
+        if counts['cutoutReady'] not in (0,1) or not 0 <= ordinary <= counts['productionChanges'] + counts.get('cutoutResumes',0):
+            raise ValueError()
     modes = MODES52 if 'legacy516Muted' in counts else ALL_MODES if 'bridged' in counts else MODES
     if 'legacy520Muted' in counts:
         if 'commentaryGuardMuted' in counts:
@@ -489,7 +493,7 @@ def report(now=None):
 
 def summarize(batches, snapshots, skips=()):
     totals = dict.fromkeys(FIELDS + STATUS_FIELDS + ACTIVITY_FIELDS + HOLD_FIELDS + FIELDS52 +
-                           FIELDS546 + ['cutoutResumes','cutoutSkipped'], 0)
+                           FIELDS546 + ['cutoutResumes','cutoutSkipped','cutoutPlayerReturns'], 0)
     guarded = dict.fromkeys(totals, 0)
     sports = dict.fromkeys(totals, 0)
     confirmed = dict.fromkeys(totals, 0)
@@ -547,8 +551,10 @@ def summarize(batches, snapshots, skips=()):
         out.extend(['', '## Missed cutout availability', '',
                     f"Eligible automatic mutes on v5.4.6 or later · {totals['cutoutOffers']}",
                     "Each opportunity counts once, even if it spans uploads. Only submitted flags supply labels."])
+    if any('cutoutPlayerReturns' in row for row in batches):
+        out.append(f"v5.4.8 or later · Opportunities after the player restored audio {totals['cutoutPlayerReturns']} (included above)")
     if any('cutoutResumes' in row for row in batches):
-        out.extend(['', f"v5.4.7 · Tracking recoveries {totals['cutoutResumes']} · "
+        out.extend(['', f"v5.4.7 or later · Tracking recoveries {totals['cutoutResumes']} · "
                     f"Predictions without a cutout opportunity {totals['cutoutSkipped']}"])
         if skips:
             out.extend(['', '| End time | Device and channel | Predicted mute (s) | Why the button stayed gray |',

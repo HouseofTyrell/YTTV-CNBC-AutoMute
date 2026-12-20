@@ -1282,6 +1282,147 @@ function cutoutPlayer(t,options={},initial={}) {
   return {...p,advance,replace,container,summaries};
 }
 
+function unlockedMute(t) {
+  const p=cutoutPlayer(t);
+  p.cc.style.bottom='10px';
+  p.advance('ordinary talk');
+  p.advance('get on the field');
+  assert.equal(p.video.muted,true);
+  assert.equal(p.s.adLockUntil,0);
+  p.advance('ordinary commentary');
+  return p;
+}
+
+test('Missed cutout is ready as soon as the player restores audio before the prediction ends',async t=>{
+  for (const event of [true,false]) {
+    const p=unlockedMute(t);
+    await p.w.api.syncShadow();
+    const ended=p.w.Date.now()+(event ? 0 : 150);
+    if(event){
+      p.video.muted=false;
+      p.video.dispatchEvent(new p.w.Event('volumechange'));
+    } else {
+      // Simulate a player property reset first noticed by the polling tick.
+      Object.defineProperty(p.video,'muted',{value:false,writable:true,configurable:true});
+      p.advance(undefined,150);
+    }
+    assert.equal(p.s.autoMuted,true);
+    assert.equal(p.video.muted,false);
+    assert.equal(p.s.manualOverrideUntil,ended+8000);
+    assert.equal(p.ui.cutoutBtn.disabled,false);
+    assert.equal(p.ui.cutoutBtn.style.backgroundColor,'rgb(255, 152, 47)');
+    const report=(await p.summaries()).at(-1).metrics;
+    assert.equal(report.productionChanges,0);
+    assert.equal(report.cutoutReady,1);
+    assert.equal(report.cutoutOffers,1);
+    assert.equal(report.cutoutPlayerReturns,1);
+    assert.equal(report.flags,0);
+    p.advance('more commentary');
+    if(event)p.advance('and we are back');
+    p.ui.cutoutBtn.click();
+    p.ui.cutoutBtn.click();
+    const snapshot=p.saved.yttp_feedback_log[0].snapshot;
+    assert.equal(snapshot.endedAt,ended);
+    assert.equal(snapshot.durationMs,event ? 1000 : 1150);
+    assert.equal(snapshot.age,event ? 0 : 150);
+    assert.equal(snapshot.mutedMs.production,snapshot.durationMs);
+    assert.equal(snapshot.modes.production.reason,'CONFIDENCE_HIGH');
+    assert.equal(snapshot.player,1);
+    assert.equal(snapshot.override,'auto');
+    assert.equal(p.video.muted,false);
+    assert.equal(p.s.manualOverrideUntil,ended+8000);
+    p.advance('and we are back');
+    assert.equal(p.ui.cutoutBtn.disabled,true);
+    assert.equal(p.w.api.totals.flags,1);
+    assert.equal(p.w.api.totals.cutoutOffers,1);
+    assert.equal((await p.summaries()).flatMap(r=>r.metrics.cutoutSkips).length,0);
+    const queued=p.saved.yttv_outbox_1.filter(r=>r.snapshot);
+    assert.equal(queued.length,1);
+    assert.equal(queued[0].channel,'TNT');
+    assert.ok(!JSON.stringify(queued).includes('ordinary commentary'));
+  }
+});
+
+test('player returns exclude native controls, volume changes, ambiguous playback and existing flags',t=>{
+  for(const action of ['keyboard','pointer','silent','volume','pause','seek','stale','jump',
+                       'channel','unidentified','flagged','manual','buffer','replacement']){
+    const p=unlockedMute(t);
+    if(action==='keyboard')
+      p.w.api.noteAudioIntent({type:'keydown',key:'m',isTrusted:true,composedPath:()=>[]});
+    if(action==='pointer'){
+      const btn=p.d.createElement('button');
+      btn.className='ytp-mute-button';
+      p.w.api.noteAudioIntent({type:'pointerdown',isTrusted:true,composedPath:()=>[btn]});
+    }
+    if(action==='silent')p.video.volume=0;
+    if(action==='volume')Object.defineProperty(p.video,'volume',{value:.3,writable:true});
+    if(action==='pause')Object.defineProperty(p.video,'paused',{value:true});
+    if(action==='buffer')Object.defineProperty(p.video,'readyState',{value:1});
+    if(action==='seek')p.video.dispatchEvent(new p.w.Event('seeking'));
+    if(action==='stale')p.w.Date.now=()=>107000;
+    if(action==='jump')p.video.currentTime+=10;
+    if(action==='channel')p.container.dataset.networkName='ABC';
+    if(action==='unidentified')delete p.container.dataset.networkName;
+    if(action==='flagged')p.ui.softFlagBtn.click();
+    if(action==='manual')p.ui.muteBtn.click();
+    if(action==='replacement')p.replace();
+    p.video.muted=false;
+    p.video.dispatchEvent(new p.w.Event('volumechange'));
+    assert.equal(p.video.muted,action==='manual',action);
+    assert.equal(p.ui.cutoutBtn.disabled,true,action);
+    assert.equal(p.w.api.totals.cutoutPlayerReturns,0,action);
+    assert.equal(p.w.api.totals.flags,Number(action==='flagged'),action);
+  }
+});
+
+test('player return expires from actual audio release and a new owned mute replaces it',async t=>{
+  for(const action of ['expiry','new mute','flag','hold','leave','protected','missing']){
+    const p=unlockedMute(t);
+    if(action==='protected'){
+      p.advance('back after this');
+      p.video.muted=false;
+      assert.equal(p.video.muted,true);
+      assert.equal(p.ui.cutoutBtn.disabled,true);
+      assert.equal(p.w.api.totals.cutoutPlayerReturns,0);
+      continue;
+    }
+    p.video.muted=false;
+    assert.equal(p.ui.cutoutBtn.disabled,false);
+    const ended=p.w.Date.now();
+    if(action==='expiry'){
+      p.advance('and we are back');
+      p.w.Date.now=()=>ended+60000;
+      p.w.api.updateReview();
+      assert.equal(p.ui.cutoutBtn.disabled,false);
+      p.w.Date.now=()=>ended+60001;
+      p.w.api.updateReview();
+    }
+    if(action==='new mute'){
+      for(let i=0;i<8;i++)p.advance('get on the field '+i);
+      assert.equal(p.video.muted,true);
+      assert.equal(p.ui.cutoutBtn.disabled,true);
+      p.advance('and we are back');
+      p.ui.cutoutBtn.click();
+      assert.equal(p.saved.yttp_feedback_log[0].snapshot.durationMs,1000);
+      assert.equal(p.w.api.totals.cutoutOffers,2);
+    }
+    if(action==='flag')p.ui.softFlagBtn.click();
+    if(action==='hold'){p.ui.muteBtn.click();p.advance()}
+    if(action==='missing'){
+      p.video.remove();
+      p.advance();
+      assert.equal((await p.summaries()).at(-1).metrics.cutoutReady,0);
+      p.w.api.updateReview();
+    }
+    if(action==='leave'){p.w.history.pushState({},'', '/watch/another');p.advance('and we are back')}
+    assert.equal(p.ui.cutoutBtn.disabled,true,action);
+    p.ui.cutoutBtn.click();
+    assert.equal(p.w.api.totals.flags,Number(['new mute','flag'].includes(action)),action);
+    assert.equal(p.w.api.totals.cutoutPlayerReturns,1,action);
+    assert.equal((await p.summaries()).flatMap(r=>r.metrics.cutoutSkips).length,0,action);
+  }
+});
+
 test('both TNT durations survive brief same-channel seek events and player replacements across uploads',async t=>{
   for(const [duration,delay] of [[12356,1901],[14125,2279]])for(const reset of ['seek','swap']){
     const p=cutoutPlayer(t);
