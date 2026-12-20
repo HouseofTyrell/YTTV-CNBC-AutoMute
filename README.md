@@ -26,9 +26,24 @@ python3 -I ~/.local/lib/yttv/nightly.py backtest --hours 2
 
 The default window is 24 hours. The nightly job prunes decision traces older than seven days. Summaries and flag snapshots retain their existing 31-day policy. Reports persist. Traces use the existing encrypted LAN connection and a separate queue capped at 128 packets with a 24-hour retry limit. Closing a tab, a network outage or a very busy session may leave gaps. A delayed or missing trace never counts as a matched flag.
 
-Each device and channel gets a recorded live row and 64 experimental rules. Compare ad and show matches separately. The grid tries scores 60, 65, 70 and 75, waits of zero or 0.9 seconds and holds of zero, 6, 15 or 30 seconds after qualifying evidence. The supported rule requires an additional sales cue for a score-based start. Both rules honor direct player markers, explicit break or ad phrases and paired sales/contact cues immediately. A return phrase or fresh play-by-play without sales cues can end a simulated hold. Each rule tracks its own timer.
+Each device and channel gets all 14 recorded mode predictions and 64 experimental rules. Compare ad and show matches separately. The grid tries scores 60, 65, 70 and 75, waits of zero or 0.9 seconds and holds of zero, 6, 15 or 30 seconds after qualifying evidence. The supported rule requires an additional sales cue for a score-based start. Both rules honor direct player markers, explicit break or ad phrases and paired sales/contact cues immediately. A return phrase or fresh play-by-play without sales cues can end a simulated hold. Each rule tracks its own timer.
 
 These simulations recombine observed numeric weights. They cannot recover new words, rerun arbitrary caption rules, or completely remove the effects of earlier corrections on the original signal weights. The simulated score starts at 50 and omits the correction signal and browser lock floor. It is distinct from the saved live threshold. The report gives ad and show matches equal weight when ranking, excludes missing, conflicting and forced-override labels, and leaves passive time unscored. When both periods contain at least two examples of each class, later flags are reserved for evaluation with a two-minute gap. Sparse results are exploratory. Changes are never applied automatically.
+
+### Commercial timing and show interruptions
+
+The command and combined nightly report measure **detector decisions**. Predictions are available even when you hold the player muted. They cannot measure speaker volume or the delay between a decision and actual audio playback.
+
+| Metric | What counts |
+|---|---|
+| Detection | A complete player-marked interval with some predicted mute time. A mute already in progress is noted separately. |
+| First mute | Delay from the first marked sample to a mute. Zero means the first sample was already muted. Misses have no delay. |
+| Coverage | Percentage and duration of marked time muted, weighted by elapsed milliseconds. |
+| Early returns | Intervals with an unmute after the first hit, number of reopenings, and predicted audible seconds before the marker ends. |
+| Release | Time from marker end to the first play decision for modes still muted at the boundary. Another marker, a gap, or a recording ending first gives only a lower bound. |
+| False mutes | Muted show flags over linked show flags, distinct mute episodes touching those flags, and lengths of episodes with both ends observed. A show flag confirms one moment. The full episode can include ads. |
+
+Times show median and maximum over observed outcomes. Missing evidence appears as a dash. Partial markers at stream boundaries are excluded. A player marker can cover just part of an ad and is itself an input to some detectors. The marker ending does not confirm the program has returned. Check the separate flag table for missed unmarked ads, and avoid interpreting high marker coverage as overall accuracy. Duplicate timestamps contribute no extra time. Neither a missing packet nor a session or channel change can extend an interval.
 
 ## Live detection (v5.6.0 and v5.7.0)
 

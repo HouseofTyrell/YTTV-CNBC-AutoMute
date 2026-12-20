@@ -788,3 +788,100 @@ class Nightly(unittest.TestCase):
                     dict(commentaryGuardActiveMuted=1),dict(commentaryGuardCorrect=2)]:
             with patch.dict(self.metrics,bad), self.assertRaises(ValueError):
                 nightly.accept(self.packet())
+
+
+    def test_all_recorded_and_simulated_modes_in_daily_report(self):
+        # Two sources of marker evidence. All frames request mute manually,
+        # but the predictions must come exclusively from the individual bits.
+        rep=nightly.replay
+        self.assertEqual(len(rep.MODES),len(rep.MODE_NAMES))
+        trace=self.trace()
+        def frame(ms,mask,marker=0):
+            row=[ms,256+8192,50,65,0,0,0,2,18,mask]
+            if marker==1:
+                row.extend([0,100])
+            if marker==2:
+                row[1]|=65536
+            return row
+        trace['rows']=[frame(0,0),frame(100,1+2048,1),frame(400,2,2),frame(850,2),frame(1100,0)]
+        nightly.accept(self.replay_packet(trace,channel='TNT'))
+        lo=trace['start']
+        with sqlite3.connect(nightly.ROOT/'stats.sqlite') as db:
+            runs,stats=rep.compare(db,'unassigned','TNT',lo,lo+2000,include_modes=True)
+            self.assertEqual(len(runs),78)
+            self.assertEqual(len({r.name() for r in runs}),78)
+            self.assertEqual(stats['manual'],1100)
+            self.assertEqual(stats['active'],0)
+            self.assertTrue(all(r.timing.spans==1 and r.timing.ad_ms==750 for r in runs))
+            self.assertTrue(all(r.timing.false_count==0 for r in runs))
+            by_mode={r.mode:r.timing for r in runs if r.config is None}
+            self.assertEqual(by_mode[0].covered_ms,300)
+            self.assertEqual(by_mode[11].covered_ms,300)
+            self.assertEqual(by_mode[0].leak_ms,450)
+            self.assertEqual(by_mode[0].releases,[])
+            self.assertEqual(by_mode[1].entries,[300])
+            self.assertEqual(by_mode[1].releases,[250])
+            self.assertEqual(by_mode[2].entries,[])
+            self.assertTrue(all(r.timing.covered_ms==750 for r in runs if r.config))
+        end=dt.datetime.fromtimestamp(self.stamp)+dt.timedelta(days=1)
+        result=nightly.report(end)
+        section=result.split('#### Commercial timing and show interruptions')[1].split('#### Flag accuracy')[0]
+        self.assertEqual(sum(s.startswith('| ') for s in section.splitlines()),79)
+        self.assertIn('0/1 | — | 0.0%',section)
+        self.assertIn('0.300 / 0.300',section)
+        self.assertIn('0.250 / 0.250',section)
+
+    def test_marker_metrics_do_not_cross_missing_packets(self):
+        trace=self.trace()
+        trace['rows'][1].extend([0,70])
+        nightly.accept(self.replay_packet(trace))
+        second=self.trace()|dict(seq=2,start=trace['start']+1200,rows=[[0,17,50,65,0,0,0,0,18,0]])
+        nightly.accept(self.replay_packet(second,'2'))
+        with sqlite3.connect(nightly.ROOT/'stats.sqlite') as db:
+            def timing():
+                return nightly.replay.compare(db,'unassigned','TNT',trace['start'],trace['start']+4000)[0][0].timing
+            self.assertEqual((timing().partial,timing().spans),(1,0))
+            db.execute('UPDATE traces SET seq=1 WHERE seq=2')
+            self.assertEqual((timing().partial,timing().spans,timing().ad_ms),(0,1,100))
+            db.execute('UPDATE traces SET sid=? WHERE seq=1',('f'*16,))
+            self.assertEqual((timing().partial,timing().spans),(1,0))
+
+
+class TimingTests(unittest.TestCase):
+    def measure(self,*segments):
+        m=nightly.replay.Timing()
+        for events in segments:
+            for event in events:
+                m.observe(*event)
+            m.finish(events[-1][0])
+        return m
+
+    def test_multiple_reopens_misses_preexisting_mute_and_release(self):
+        m=self.measure([(0,0,0),(100,1,0),(200,1,1),(400,1,0),(450,1,1),
+                        (500,1,0),(700,1,1),(900,0,1),(1300,0,0),
+                        (1400,1,0),(1500,0,0),(1600,0,1),(1700,1,1),(2000,0,0)])
+        self.assertEqual((m.spans,m.entries,m.already),(3,[100,0],1))
+        self.assertEqual((m.ad_ms,m.covered_ms),(1200,750))
+        self.assertEqual((m.interrupted,m.reopens,m.leak_ms),(1,2,250))
+        self.assertEqual(m.releases,[400,0])
+        self.assertEqual(nightly.replay.seconds(m.releases),'0.200 / 0.400')
+
+    def test_censored_release_new_marker_and_partial_boundaries(self):
+        m=self.measure([(0,1,1),(100,0,1),(200,1,1),(300,0,1),(900,1,1),(1000,0,1),(1100,0,1)],
+                       [(2000,0,0),(2100,1,0)])
+        self.assertEqual((m.spans,m.partial),(2,2))
+        self.assertEqual(m.censored,[600,100])
+        self.assertFalse(m.releases)
+
+    def test_coincident_samples_and_distinct_false_mutes(self):
+        m=self.measure([(0,0,0),(20,1,1),(20,1,0),(50,1,1),(80,0,1,True),
+                        (90,0,1,True),(120,0,0),(160,0,1,True),(310,0,1)],
+                       [(400,0,1,True),(410,0,0)])
+        self.assertEqual((m.entries,m.covered_ms,m.releases),([30],30,[40]))
+        self.assertEqual((m.false_count,m.false_lengths),(3,[70]))
+
+    def test_passive_mutes_are_not_false_mutes(self):
+        m=self.measure([(10,0,0),(20,0,1),(80,0,0)])
+        self.assertFalse(m.false_count)
+        self.assertFalse(m.false_lengths)
+        self.assertEqual(m.spans,0)

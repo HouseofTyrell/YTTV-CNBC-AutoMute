@@ -1,6 +1,8 @@
 """Version 1 numeric decision traces. No captions or raw media are accepted."""
 from collections import defaultdict
 from itertools import product
+from statistics import median
+from datetime import datetime
 import json
 import re
 
@@ -82,8 +84,104 @@ def evidence(row):
     return direct,explicit,sale,support,program,score
 
 
+# Prediction bit order is part of wire format 1. Never use the manual hold
+# or the requested audio state as a detector prediction.
+MODE_NAMES = ('Recorded live detector', 'Aggressive', 'Conservative', 'Adaptive',
+              'Break Hold 6s', 'Legacy 5.1.6', 'Legacy 5.2.0', 'Break Hold 30s',
+              'Confirmed Break', 'Adaptive Sports', 'Commentary Guard',
+              'Break Hold 15s', 'Ad Evidence', 'Break Start')
+
+
+class Timing:
+    """Integrate detector decisions over [time, next time) inside one stream."""
+    def __init__(self):
+        self.spans = self.partial = self.ad_ms = self.covered_ms = 0
+        self.already = self.interrupted = self.reopens = self.leak_ms = 0
+        self.entries, self.releases, self.censored = [], [], []
+        self.false_count = 0
+        self.false_lengths = []
+        self._clear()
+
+    def _clear(self):
+        self.pending = self.last = self.start = self.wait = None
+        self.marked = self.muted = self.flagged = False
+        self.mute_start = None
+
+    def observe(self, at, marked, muted, show=False):
+        # Consecutive observations can share a millisecond. Only the final
+        # decision at that time owns the following interval.
+        if self.pending:
+            if self.pending[0] != at:
+                self._event(*self.pending)
+            else:
+                show = show or self.pending[3]
+        self.pending = (at, marked, muted, show)
+
+    def finish(self, at):
+        if self.pending:
+            self._event(*self.pending)
+        if self.marked:
+            self.partial += 1
+        if self.wait is not None:
+            self.censored.append(at - self.wait)
+        self._clear()
+
+    def _event(self, at, marked, muted, show):
+        # A marked interval is eligible only with observed edges on both
+        # sides. Accumulate locally until the closing edge is established.
+        if self.start is not None:
+            duration = at - self.last
+            if self.muted:
+                if self.first is None:
+                    self.first = self.last
+                self.covered += duration
+            elif self.first is not None:
+                self.leak += duration
+            if not marked:
+                self.spans += 1
+                self.ad_ms += at - self.start
+                self.covered_ms += self.covered
+                if self.first is not None:
+                    self.entries.append(self.first - self.start)
+                    self.already += self.pre_muted
+                    self.interrupted += self.leak > 0
+                    self.reopens += self.gaps
+                    self.leak_ms += self.leak
+                    if self.muted:
+                        self.wait = at
+                self.start = None
+            elif self.muted and not muted:
+                self.gaps += 1
+        elif self.marked and not marked:
+            self.partial += 1
+        if self.wait is not None:
+            # A later ad marker cannot establish a program return.
+            if marked or not muted:
+                (self.censored if marked else self.releases).append(at - self.wait)
+                self.wait = None
+        if marked and not self.marked and self.last is not None:
+            self.start = at
+            self.first = None
+            self.pre_muted = self.muted and muted
+            self.covered = self.leak = self.gaps = 0
+
+        # Show flags are point labels. Count the surrounding prediction once,
+        # even if the viewer flags it twice. Do not impute a show boundary.
+        if muted and not self.muted:
+            self.mute_start = at if self.last is not None else None
+            self.flagged = False
+        if muted and show and not self.flagged:
+            self.false_count += 1
+            self.flagged = True
+        if self.muted and not muted and self.flagged and self.mute_start is not None:
+            self.false_lengths.append(at - self.mute_start)
+        self.last, self.marked, self.muted = at, marked, muted
+
+
 class Run:
-    def __init__(self, config=None):
+    def __init__(self, config=None, mode=0):
+        self.mode=mode
+        self.timing=Timing()
         self.config=config
         self.muted_ms=self.short=self.starts=0
         self.labels=[]
@@ -128,7 +226,7 @@ class Run:
 
     def name(self):
         if not self.config:
-            return 'Recorded live detector'
+            return MODE_NAMES[self.mode]
         threshold,dwell,hold,gate=self.config
         return f'{gate} · {threshold} · {dwell/1000:g}s · {hold/1000:g}s'
 
@@ -142,7 +240,7 @@ class Run:
         return counts
 
 
-def compare(db,source,channel,lo,hi):
+def compare(db,source,channel,lo,hi,*,include_modes=False):
     # Index explicit labels by the exact pre-feedback frame. Late cutout clicks
     # reference the earlier muted sample, including across packet boundaries.
     labels=defaultdict(list)
@@ -155,7 +253,10 @@ def compare(db,source,channel,lo,hi):
         if lo<=at<hi:
             labels[tuple(f['frame'])].append((at,f['expected']=='ad',f['modes']['production']['mute']))
     runs=[Run()]+[Run(c) for c in GRID]
+    if include_modes:
+        runs.extend(Run(mode=i) for i in range(1,len(MODES)))
     last=None
+    first_at=last_at=None
     samples=span=segments=manual=active=0
     for sid,seq,start,raw in db.execute(
             'SELECT sid,seq,start,frames FROM traces WHERE source=? AND channel=? AND end>=? AND start<? ORDER BY sid,seq',
@@ -164,13 +265,20 @@ def compare(db,source,channel,lo,hi):
             at=start+row[0]
             if not lo<=at<hi:
                 continue
+            if first_at is None or at<first_at:
+                first_at=at
+            if last_at is None or at>last_at:
+                last_at=at
             live=bool(row[9]&1)
             dt=at-last[2] if last else 0
             if not last or last[:2]!=(sid,seq if i else seq-1) or not 0<=dt<=MAX_GAP:
                 segments+=1
                 dt=0
                 for r in runs:
+                    if last:
+                        r.timing.finish(last[2])
                     r.reset()
+                last_marker=None
             if dt:
                 span+=dt
                 if last[3]&256:
@@ -186,10 +294,67 @@ def compare(db,source,channel,lo,hi):
                 if t==at and muted==live:
                     label=ad
             inputs=evidence(row)
+            marked=inputs[0]
+            edge=marked!=last_marker
             for r in runs:
-                r.step(at,dt,inputs,live,label)
+                before=r.on
+                prediction=bool(row[9] & (1 << r.mode)) if r.mode else live
+                r.step(at,dt,inputs,prediction,label)
+                if edge or before!=r.on or label is False:
+                    r.timing.observe(at,marked,r.on,label is False)
+            last_marker=marked
+    if last:
+        for r in runs:
+            r.timing.finish(last[2])
     return runs,dict(samples=samples,span=span,segments=segments,manual=manual,active=active,
-                     unlinked=len(labels)-len(runs[0].labels))
+                     first_at=first_at,last_at=last_at,unlinked=len(labels)-len(runs[0].labels))
+
+
+def seconds(values):
+    if not values:
+        return '—'
+    return f'{median(values)/1000:.3f} / {max(values)/1000:.3f}'
+
+
+def timing_row(run):
+    t=run.timing
+    num=len(t.entries)
+    detected=f'{num}/{t.spans}' if t.spans else '—'
+    if t.already:
+        detected+=f' ({t.already} already muted)'
+    coverage='—'
+    if t.ad_ms:
+        # Avoid rounding a partially covered interval up to 100%.
+        percent=t.covered_ms*1000//t.ad_ms/10
+        coverage=f'{percent:.1f}% ({t.covered_ms/1000:.3f}s)'
+    gaps='—' if not num else f'{t.interrupted}/{num} · {t.reopens} · {t.leak_ms/1000:.3f}s'
+    release=seconds(t.releases)
+    if t.releases:
+        release+=f' (n={len(t.releases)})'
+    if t.censored:
+        release=(release+' · ' if t.releases else '')+f'{len(t.censored)} open · ≥{max(t.censored)/1000:.3f}s longest'
+    _,_,played,shows=run.results()
+    false='—'
+    if shows:
+        false=f'{shows-played}/{shows} flags · {t.false_count} mute'+('' if t.false_count==1 else 's')
+        if t.false_lengths:
+            false+=f' · {seconds(t.false_lengths)}s'
+        if t.false_count>len(t.false_lengths):
+            false+=f' · {t.false_count-len(t.false_lengths)} incomplete'
+    return (f'| {run.name()} | {detected} | {seconds(t.entries)} | {coverage} | '
+            f'{gaps} | {release} | {false} |')
+
+
+def timing_table(runs):
+    t=runs[0].timing
+    lines=['','#### Commercial timing and show interruptions','',
+           f'Complete player-marked intervals · {t.spans} ({t.ad_ms/1000:.3f}s). '
+           f'Partial intervals excluded · {t.partial}. Times show median / maximum in seconds. '
+           'A dash means no eligible observation.','',
+           '| Detector | Detected | First mute (s) | Marked time muted | Early returns | Release (s) | False mutes at show flags |',
+           '|---|---:|---:|---:|---:|---:|---:|']
+    lines.extend(timing_row(r) for r in runs)
+    return lines
 
 
 def summary(runs,stats):
@@ -198,6 +363,14 @@ def summary(runs,stats):
     lines=[f"{samples:,} decisions · {stats['span']/60000:.1f} min in {stats['segments']} continuous segments · "
            f"{stats['manual']/60000:.1f} min manually muted · {stats['active']/60000:.1f} min active tuning",
            f"{len(live.labels)} linked flag moments · {stats['unlinked']} unavailable or ambiguous references"]
+    if stats.get('first_at') is not None:
+        def local(ms):
+            return datetime.fromtimestamp(ms/1000).strftime('%Y-%m-%d %H:%M:%S')
+        lines.insert(0,f"Observed from {local(stats['first_at'])} to {local(stats['last_at'])} local time.")
+    recorded=[r for r in runs if r.config is None]
+    simulated=[r for r in runs if r.config is not None]
+    lines+=timing_table(recorded+simulated)
+    lines+=['','#### Flag accuracy and predicted mute totals','']
     times=sorted(t for t,_,_ in live.labels)
     # Reserve later observations for checking the choice. Leave a two-minute
     # gap so adjacent corrections from one break do not dominate both sides.
@@ -221,8 +394,8 @@ def summary(runs,stats):
             '|---|---:|---:|---:|---:|---:|---:|---:|']
     def rate(a,n):
         return f'{a}/{n}' if n else '—'
-    candidates=sorted(runs[1:],key=rank) if n and m else runs[1:]
-    for r in [live]+candidates:
+    candidates=sorted(simulated,key=rank) if n and m else simulated
+    for r in recorded+candidates:
         a,n,s,m=r.results(hi=end)
         b,k,p,q=r.results(lo=split) if held_out else [0]*4
         lines.append(f'| {r.name()} | {rate(a,n)} | {rate(s,m)} | {rate(b,k)} | {rate(p,q)} | '
@@ -232,17 +405,31 @@ def summary(runs,stats):
 
 def report(db,lo,hi,labels):
     lines=['## Offline backtest', '',
-           f'{len(GRID)} simulated rules on recorded detector inputs. The live row includes effects of earlier corrections. '
+           f'{len(MODES)} recorded modes and {len(GRID)} simulated rules per device and channel. '
+           'These are predictions, even during a manual mute. The live row includes effects of earlier corrections. '
            'Simulations never use labels as inputs. Recorded signal weights can retain effects of earlier browser state.',
            'Only explicit labels are scored. Flags select difficult moments and cannot measure overall accuracy. '
            'Mute durations, starts and completed short intervals describe all observed playback, including passive time.',
-           'Ranking weights the ad and show match rates equally. Ties retain grid order. No changes are applied.']
+           'Ranking weights the ad and show match rates equally. Ties retain grid order. No changes are applied.',
+           '', '### Reading the timing results','',
+           '- **Detection and first mute** use complete player ad markers, which can cover only part of a commercial. '
+           'A hit needs positive muted time. A zero means muted on the first marked sample, including existing mutes. '
+           'Misses have no entry latency.',
+           '- **Coverage** weights marked time by duration. **Early returns** show affected hits / hits, '
+           'reopenings and audible seconds after the first mute. Markers also feed some detectors, '
+           'so this cannot measure unmarked ads or independent accuracy.',
+           '- **Release** measures time from marker end to the first play prediction for hits still muted at the boundary. '
+           'A new marker, data gap or recording end leaves an open lower bound, excluded from the median and maximum. '
+           'The actual program may resume later than the marker ends.',
+           '- **False mutes** show muted show flags / linked show flags, distinct mute episodes touching those flags, '
+           'and median / maximum full episode lengths when both ends are observed. Only the flagged moment '
+           'is confirmed as show. Unmarked time is unknown.']
     pairs=db.execute('SELECT DISTINCT source,channel FROM traces WHERE end>=? AND start<? ORDER BY source,channel',
                      (lo,hi)).fetchall()
     for source,channel in pairs:
         name=labels.get(source,'LAN '+source[:8])
         lines+=['',f'### {name} · {channel}','']
-        lines+=summary(*compare(db,source,channel,lo,hi))
+        lines+=summary(*compare(db,source,channel,lo,hi,include_modes=True))
     if not pairs:
         lines+=['','No decision traces received in this period.']
     return lines
