@@ -464,7 +464,7 @@ test('two flags retain the original decisions, thresholds and label for each cli
   const panel=p.d.querySelector('#flagSnapshots').textContent;
   assert.match(panel,/labeled show/);
   assert.match(panel,/labeled ad/);
-  assert.match(panel,/conservative/);
+  assert.match(panel,/Conservative/);
 });
 test('adaptive fingerprint explains a disagreement without leaking text',t=>{
   const p=player(t);
@@ -876,7 +876,7 @@ test('Commentary Guard skips short caption-loss locks without changing productio
     p.gap(duration);
     assert.equal(p.video.muted,true);
     const snap=p.w.api.shadowFlag('',true,true);
-    assert.equal(Object.keys(snap.modes).length,11);
+    assert.equal(Object.keys(snap.modes).length,12);
     assert.equal(snap.modes.production.mute,true);
     assert.equal(snap.modes.commentaryGuard.mute,false);
     assert.equal(snap.modes.commentaryGuard.reason,'COMMENTARY_GAP');
@@ -1128,7 +1128,7 @@ test('Missed cutout scores the last muted frame after commentary returns without
   assert.equal(snap.modes.production.mute,true);
   assert.equal(snap.modes.commentaryGuard.reason,'COMMENTARY_GAP');
   assert.equal(snap.signals[0][0],'captionLoss');
-  assert.equal(Object.keys(snap.modes).length,11);
+  assert.equal(Object.keys(snap.modes).length,12);
   assert.ok(!JSON.stringify(entry).includes('private'));
   assert.deepEqual([p.video.muted,p.video.volume,p.s.adLockUntil,p.s.manualOverrideUntil,p.s.correctionMuteUntil,
     ...p.w.api.predictions,...p.w.api.library.keys()],before);
@@ -1282,6 +1282,119 @@ function cutoutPlayer(t,options={},initial={}) {
   return {...p,advance,replace,container,summaries};
 }
 
+test('TNT uses the existing Conservative decision at 70 and keeps the original 65 detector in shadow',async t=>{
+  const p=cutoutPlayer(t,{captionWindowSize:1,showHUD:true});
+  p.cc.style.bottom='10px';
+  p.advance('ordinary talk');
+  p.advance('get on the field');
+  assert.equal(p.video.muted,false);
+  assert.equal(p.s.autoMuted,false);
+  assert.match(p.ui.hudEl.textContent,/68\/70/);
+  const f=p.w.api.shadowFlag('',false,true);
+  assert.equal(f.liveMode,'conservative');
+  assert.equal(f.modes.production.score,68);
+  assert.equal(f.modes.production.threshold,70);
+  assert.deepEqual(f.modes.production,f.modes.conservative);
+  assert.equal(f.modes.hold15.threshold,65);
+  assert.equal(f.modes.hold15.mute,true);
+  assert.equal(f.modes.hold15.reason,'CONFIDENCE_HIGH');
+  p.advance('ordinary commentary');
+  p.advance('>> hello');
+  assert.equal(p.video.muted,false);
+  assert.equal(p.w.api.predictions[11],true);
+  assert.equal(p.ui.cutoutBtn.disabled,true);
+  assert.equal(p.w.api.totals.cutoutOffers,0);
+  const m=(await p.summaries()).find(r=>r.channel==='TNT').metrics;
+  assert.equal(m.tntLive,1);
+  assert.equal(m.productionMuted,0);
+  assert.equal(m.conservativeDiff,0);
+  assert.equal(m.hold15Muted,2000);
+  assert.equal(m.hold15Diff,2000);
+  assert.equal(m.hold15Correct,1);
+  assert.equal(m.productionCorrect,0);
+  p.ui.settingsBtn.click();
+  assert.match(p.d.querySelector('#shadowStats').textContent,/Live · Conservative · threshold 70/);
+});
+
+test('TNT setting defaults on, survives saves, and splits the same watch into separate live comparisons',async t=>{
+  const p=cutoutPlayer(t,{volumeRampMs:0});
+  p.advance('back after this');
+  p.advance('>> federal reserve');
+  assert.equal(p.video.muted,false);
+  assert.equal(p.w.api.predictions[11],true);
+  assert.equal(p.ui.cutoutBtn.disabled,false);
+  p.ui.settingsBtn.click();
+  const toggle=p.d.querySelector('#tntConservative');
+  assert.equal(toggle.checked,true);
+  toggle.click();
+  p.d.querySelector('#yttp-save').click();
+  assert.equal(p.saved.yttp_settings_v5.tntConservative,false);
+  assert.equal(p.saved.yttp_settings_v5.confidenceThreshold,65);
+  assert.equal(p.ui.cutoutBtn.disabled,true);
+  p.advance('back after this');
+  p.advance('>> federal reserve');
+  assert.equal(p.video.muted,true);
+  p.ui.flagBtn.click();
+  const f=p.saved.yttp_feedback_log.at(-1).snapshot;
+  assert.equal(f.liveMode,'hold15');
+  assert.deepEqual(f.modes.production,f.modes.hold15);
+  assert.equal(f.modes.production.reason,'HOLD_WAIT');
+  assert.equal(f.modes.conservative.mute,false);
+  const packets=(await p.summaries()).filter(r=>r.channel==='TNT');
+  assert.deepEqual(packets.map(r=>r.metrics.tntLive),[1,0]);
+  assert.equal(packets[0].metrics.conservativeDiff,0);
+  assert.equal(packets[1].metrics.hold15Diff,0);
+  assert.equal(p.saved.yttv_pair_1,'c'.repeat(64));
+  p.ui.settingsBtn.click();
+  assert.match(p.d.querySelector('#shadowStats').textContent,/Live · Break Hold 15s · threshold 65/);
+  toggle.click();
+  p.d.querySelector('#yttp-save').click();
+  assert.equal(p.saved.yttp_settings_v5.tntConservative,true);
+});
+
+test('only identified TNT skips the hold, including without reporting, with manual audio preserved',t=>{
+  for(const shadowMode of [true,false])for(const channel of ['TNT','ABC','CNBC','Unknown']){
+    const p=player(t,{shadowMode,volumeRampMs:0,confidenceThreshold:60});
+    p.video.parentElement.dataset.networkName=channel;
+    p.step('ordinary program',1100);
+    p.step('back after this');
+    assert.equal(p.video.muted,true);
+    p.step('>> federal reserve');
+    assert.equal(p.video.muted,channel!=='TNT',channel);
+    if(shadowMode){
+      const f=p.w.api.shadowFlag('',p.s.autoMuted,true);
+      assert.equal(f.modes.production.threshold,channel==='TNT'?65:60);
+      assert.equal(f.liveMode,channel==='TNT'?'conservative':'hold15');
+    } else assert.equal(p.w.api.totals.watched,0);
+    p.ui.muteBtn.click();
+    p.step('and we are back');
+    assert.equal(p.video.muted,true);
+    p.ui.muteBtn.click();
+    p.step('ordinary program');
+    assert.equal(p.video.muted,false);
+  }
+});
+
+test('TNT ad corrections survive UI saves and native controls still take priority',t=>{
+  const p=cutoutPlayer(t,{volumeRampMs:0});
+  p.ui.flagBtn.click();
+  assert.equal(p.video.muted,true);
+  assert.equal(p.saved.yttp_feedback_log[0].snapshot.liveMode,'conservative');
+  p.ui.settingsBtn.click();
+  p.d.querySelector('#showHUD').click();
+  p.d.querySelector('#yttp-save').click();
+  for(let i=0;i<10;i++)p.advance('ordinary play '+i);
+  assert.equal(p.video.muted,true);
+  p.video.muted=false;
+  assert.equal(p.video.muted,true);
+  p.w.api.noteAudioIntent({type:'keydown',key:'m',isTrusted:true,composedPath:()=>[]});
+  p.video.muted=false;
+  p.advance();
+  assert.equal(p.video.muted,false);
+  p.advance('and we are back');
+  assert.equal(p.ui.cutoutBtn.disabled,true);
+});
+
 function unlockedMute(t) {
   const p=cutoutPlayer(t);
   p.cc.style.bottom='10px';
@@ -1424,8 +1537,8 @@ test('player return expires from actual audio release and a new owned mute repla
 });
 
 test('both TNT durations survive brief same-channel seek events and player replacements across uploads',async t=>{
-  for(const [duration,delay] of [[12356,1901],[14125,2279]])for(const reset of ['seek','swap']){
-    const p=cutoutPlayer(t);
+  for(const tntConservative of [false,true])for(const [duration,delay] of [[12356,1901],[14125,2279]])for(const reset of ['seek','swap']){
+    const p=cutoutPlayer(t,{tntConservative});
     p.advance('back after this');
     let video=p.video;
     let remaining=duration-delay;
@@ -1448,11 +1561,15 @@ test('both TNT durations survive brief same-channel seek events and player repla
     p.ui.cutoutBtn.click();p.ui.cutoutBtn.click();
     assert.equal(p.w.api.totals.flags,1);
     const f=p.saved.yttp_feedback_log[0].snapshot;
-    assert.equal(f.durationMs,duration);
-    assert.equal(f.mutedMs.production,duration);
+    const actual=tntConservative ? duration-delay : duration;
+    assert.equal(f.durationMs,actual);
+    assert.equal(f.mutedMs.production,actual);
+    assert.equal(f.mutedMs.hold15,actual);
+    assert.equal(f.liveMode,tntConservative ? 'conservative' : 'hold15');
+    assert.deepEqual(f.modes.production,f.modes[f.liveMode]);
     assert.equal(f.mutedMs.legacy520,duration-delay);
     assert.equal(f.channel,'TNT');
-    assert.equal(f.modes.production.reason,'HOLD_WAIT');
+    if(!tntConservative)assert.equal(f.modes.production.reason,'HOLD_WAIT');
     assert.equal((await p.summaries()).flatMap(r=>r.metrics.cutoutSkips).length,0);
   }
 });

@@ -57,6 +57,9 @@ FIELDS543 = FIELDS542 + ['shortMutes', 'shortAvoided'] + ['commentaryGuard'+suff
 FIELDS546 = FIELDS543 + ['cutoutOffers', 'cutoutReady']
 FIELDS547 = FIELDS546 + ['cutoutResumes', 'cutoutSkips']
 FIELDS548 = FIELDS547 + ['cutoutPlayerReturns']
+MODES55 = MODES543 + ['hold15']
+MODE_SUFFIXES = ('Muted','Diff','Changes','Correct','ActiveMuted','ActiveDiff')
+FIELDS55 = FIELDS548 + ['tntLive'] + ['hold15'+k for k in MODE_SUFFIXES]
 CUTOUT_REASONS = {
     'manualHold': 'Manual mute was active',
     'automationOff': 'Automation was paused',
@@ -124,12 +127,16 @@ captionBottomed testimonialAd programAllow returnFromBreak anchorName guestIntro
 speakerMarker conversational correction mildGate""".split())
 
 
-def validate_snapshot(s, stamp):
+def validate_snapshot(s, stamp, channel='Unknown'):
     def number(v, lo, hi):
         return type(v) is int and lo <= v <= hi
 
     cutout = isinstance(s, dict) and s.get('kind') == 'cutout'
     fields = set('at kind expected reviewing hold player override age modes signals'.split())
+    if isinstance(s, dict) and 'liveMode' in s:
+        fields.add('liveMode')
+        if s['liveMode'] not in ('conservative','hold15') or (s['liveMode']=='conservative' and channel!='TNT'):
+            raise ValueError()
     if cutout:
         fields.update(('endedAt', 'durationMs', 'mutedMs'))
     if (not isinstance(s, dict) or
@@ -148,7 +155,7 @@ def validate_snapshot(s, stamp):
         if (s['expected'] != 'show' or s['hold'] or s['override'] != 'auto' or s['player'] == -1 or
                 not number(s['endedAt'], s['at']-60000, s['at']) or
                 not number(s['durationMs'], 1, 86400000) or not 0 <= s['age'] <= s['durationMs'] or
-                set(s['modes']) != set(MODES543) or not isinstance(ms, dict) or set(ms) != set(MODES543) or
+                set(s['modes']) not in (set(MODES543),set(MODES55)) or not isinstance(ms, dict) or set(ms) != set(s['modes']) or
                 any(not number(v, 0, s['durationMs']) for v in ms.values()) or
                 ms['production'] != s['durationMs']):
             raise ValueError()
@@ -156,7 +163,12 @@ def validate_snapshot(s, stamp):
         if s['modes'] or s['signals']:
             raise ValueError()
         return
-    if set(s['modes']) not in (set(MODES), set(ALL_MODES), set(MODES52), set(MODES53), set(MODES541), set(MODES542), set(MODES543)):
+    if 'liveMode' in s:
+        live = s['liveMode']
+        if (set(s['modes']) != set(MODES55) or s['modes']['production'] != s['modes'][live] or
+                (cutout and ms['production'] != ms[live])):
+            raise ValueError()
+    elif set(s['modes']) not in (set(MODES), set(ALL_MODES), set(MODES52), set(MODES53), set(MODES541), set(MODES542), set(MODES543)):
         raise ValueError()
     for name, m in s['modes'].items():
         if (not isinstance(m, dict) or set(m) != set('mute score threshold reason bonus lock votes'.split()) or
@@ -177,7 +189,8 @@ def validate_snapshot(s, stamp):
                 m['mute'] != bool(m['lock'])):
             raise ValueError()
         if m['reason'] in ('COMMENTARY_GAP', 'COMMENTARY_RETURN') and (
-                name != 'commentaryGuard' or m['mute'] or m['lock'] or not s['modes']['production']['mute']):
+                name != 'commentaryGuard' or m['mute'] or m['lock'] or
+                not s['modes']['hold15' if 'liveMode' in s else 'production']['mute']):
             raise ValueError()
         if m['reason'] == 'CONFIRMED_BREAK' and (
                 name != 'confirmedBreak' or not m['mute'] or not 1 <= m['lock'] <= 90 or m['votes'] > 1):
@@ -213,7 +226,9 @@ def flag_lines(s):
     for mode in s['modes']:
         m = s['modes'][mode]
         duration = f" {s['mutedMs'][mode]/1000:.3f} |" if cutout else ''
-        if mode == 'production' and 'legacy520' in s['modes']:
+        if mode == 'production' and s.get('liveMode') == 'conservative':
+            mode = 'Production (TNT Conservative)'
+        elif mode == 'production' and 'legacy520' in s['modes']:
             mode = 'Production (15s)'
         elif mode != 'production':
             mode = LABELS.get(mode, mode)
@@ -301,7 +316,7 @@ def accept(data, address=None):
     if type(stamp) is not int or not -60 <= time.time() - stamp <= 86400:
         raise ValueError()
     if 'snapshot' in batch:
-        validate_snapshot(batch['snapshot'], stamp)
+        validate_snapshot(batch['snapshot'], stamp, channel)
         with sqlite3.connect(ROOT / 'stats.sqlite') as db:
             db.execute('INSERT OR IGNORE INTO snapshots(id,stamp,payload,source,channel) VALUES(?,?,?,?,?)',
                        (uid, stamp, json.dumps(batch['snapshot']), source_id(address), channel))
@@ -316,7 +331,8 @@ def accept(data, address=None):
             set(FIELDS + STATUS_FIELDS + ACTIVITY_FIELDS + HOLD_FIELDS + FIELDS543),
             set(FIELDS + STATUS_FIELDS + ACTIVITY_FIELDS + HOLD_FIELDS + FIELDS546),
             set(FIELDS + STATUS_FIELDS + ACTIVITY_FIELDS + HOLD_FIELDS + FIELDS547),
-            set(FIELDS + STATUS_FIELDS + ACTIVITY_FIELDS + HOLD_FIELDS + FIELDS548)):
+            set(FIELDS + STATUS_FIELDS + ACTIVITY_FIELDS + HOLD_FIELDS + FIELDS548),
+            set(FIELDS + STATUS_FIELDS + ACTIVITY_FIELDS + HOLD_FIELDS + FIELDS55)):
         raise ValueError()
     skips = counts.pop('cutoutSkips', [])
     if 'cutoutResumes' in counts:
@@ -347,15 +363,22 @@ def accept(data, address=None):
     modes = MODES52 if 'legacy516Muted' in counts else ALL_MODES if 'bridged' in counts else MODES
     if 'legacy520Muted' in counts:
         if 'commentaryGuardMuted' in counts:
-            modes = MODES543
+            modes = MODES55 if 'tntLive' in counts else MODES543
             if not counts['shortAvoided'] <= counts['shortMutes'] <= counts['productionChanges']:
                 raise ValueError()
         elif 'adaptiveSportsMuted' in counts:
             modes = MODES542
         else:
             modes = MODES541 if 'confirmedBreakMuted' in counts else MODES53
-        # The unheld detector and 6s hold release before the 15s production hold.
-        # The 30s hold releases last. Disagreements are relative to production.
+        if 'tntLive' in counts:
+            if counts['tntLive'] not in (0,1) or (counts['tntLive'] and channel != 'TNT'):
+                raise ValueError()
+            live = 'conservative' if counts['tntLive'] else 'hold15'
+            if (counts['productionDiff'] or counts['productionActiveDiff'] or
+                    any(counts['production'+k] != counts[live+k] for k in MODE_SUFFIXES)):
+                raise ValueError()
+        # Hold timers are nested. On TNT their disagreement is measured against
+        # the independently running Conservative detector, which can release first.
         for prefix in ('', 'Active'):
             muted = prefix + 'Muted'
             diff = prefix + 'Diff'
@@ -364,6 +387,15 @@ def accept(data, address=None):
                 raise ValueError()
             if counts['legacy520'+muted] > counts['breakHold'+muted]:
                 raise ValueError()
+            if counts.get('tntLive'):
+                if not counts['breakHold'+muted] <= counts['hold15'+muted] <= counts['hold30'+muted]:
+                    raise ValueError()
+                span = counts['activeMs' if prefix else 'watched']
+                for name in ('legacy520','breakHold','hold15','hold30'):
+                    other = counts[name+muted]
+                    if not abs(other-prod) <= counts[name+diff] <= min(other+prod,2*span-other-prod):
+                        raise ValueError()
+                continue
             for name in ('legacy520','breakHold','hold30'):
                 delta = counts[name+muted] - prod
                 if counts[name+diff] != (delta if name == 'hold30' else -delta):
@@ -493,7 +525,9 @@ def report(now=None):
 
 def summarize(batches, snapshots, skips=()):
     totals = dict.fromkeys(FIELDS + STATUS_FIELDS + ACTIVITY_FIELDS + HOLD_FIELDS + FIELDS52 +
-                           FIELDS546 + ['cutoutResumes','cutoutSkipped','cutoutPlayerReturns'], 0)
+                           FIELDS546 + ['cutoutResumes','cutoutSkipped','cutoutPlayerReturns','tntLive'], 0)
+    tnt = dict.fromkeys(totals, 0)
+    standard = dict.fromkeys(totals, 0)
     guarded = dict.fromkeys(totals, 0)
     sports = dict.fromkeys(totals, 0)
     confirmed = dict.fromkeys(totals, 0)
@@ -514,7 +548,10 @@ def summarize(batches, snapshots, skips=()):
             latest = counts
         for field, value in counts.items():
             totals[field] += value
-            if 'commentaryGuardMuted' in counts:
+            if 'tntLive' in counts:
+                group = tnt if counts['tntLive'] else standard
+                group[field] += value
+            elif 'commentaryGuardMuted' in counts:
                 guarded[field] += value
             elif 'adaptiveSportsMuted' in counts:
                 sports[field] += value
@@ -575,7 +612,8 @@ def summarize(batches, snapshots, skips=()):
                        f"{paired[m+'ActiveDiff']/1000:.1f} | {matched} |")
     for version, data, mode_names in [('v5.2',current,MODES52), ('v5.3',promoted,MODES53),
                                       ('v5.4.1',confirmed,MODES541), ('v5.4.2',sports,MODES542),
-                                      ('v5.4.3',guarded,MODES543)]:
+                                      ('v5.4.3',guarded,MODES543), ('v5.5 · Break Hold 15s live',standard,MODES55),
+                                      ('v5.5 · TNT Conservative live',tnt,MODES55)]:
         if not (data['watched'] or data['flags']):
             continue
         out.extend(['', f'## {version} comparison', '',
@@ -584,6 +622,8 @@ def summarize(batches, snapshots, skips=()):
                     '|---|---:|---:|---:|---:|---:|'])
         for m in mode_names:
             label = 'Production (15s)' if m == 'production' and 'legacy520' in mode_names else LABELS.get(m,m)
+            if m == 'production' and data is tnt:
+                label = 'Production (TNT Conservative)'
             matched = f"{data[m+'Correct']}/{data['flags']}" if data['flags'] else 'None labeled'
             out.append(f"| {label} | {data[m+'Muted']/1000:.1f} | {data[m+'Diff']/1000:.1f} | "
                        f"{data[m+'ActiveDiff']/1000:.1f} | {data[m+'Changes']} | {matched} |")

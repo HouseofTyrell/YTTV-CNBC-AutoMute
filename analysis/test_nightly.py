@@ -394,6 +394,68 @@ class Nightly(unittest.TestCase):
             self.assertIn('Player released',data)
             self.assertNotIn('Playback position jumped',data)
 
+    def test_tnt_live_reporting_compares_the_same_uploads_separately(self):
+        fields=nightly.FIELDS+nightly.STATUS_FIELDS+nightly.ACTIVITY_FIELDS+nightly.HOLD_FIELDS+nightly.FIELDS55
+        tnt=dict.fromkeys(fields,0)
+        tnt.update(watched=60000,tntLive=1,cutoutSkips=[],hold15Muted=15000,hold15Diff=15000,
+                   hold30Muted=30000,hold30Diff=30000,breakHoldMuted=6000,breakHoldDiff=6000,
+                   flags=1,corrections=1,hold15Correct=1)
+        standard=dict.fromkeys(fields,0)
+        standard.update(watched=120000,cutoutSkips=[],conservativeDiff=1000,conservativeMuted=1000)
+        def upload(metrics,channel='TNT',uid='a'):
+            iv=os.urandom(12)
+            msg=dict(id=uid*32,stamp=self.stamp,channel=channel,metrics=metrics)
+            nightly.accept(iv+AESGCM(self.key).encrypt(iv,json.dumps(msg).encode(),b'yttv-1'))
+        for bad in [dict(tntLive=2),dict(tntLive=False),dict(conservativeCorrect=1),
+                    dict(productionChanges=1),dict(hold15Diff=0),dict(hold15Muted=5000,hold15Diff=5000),
+                    dict(hold15Muted=32000,hold15Diff=32000),dict(conservativeDiff=1000)]:
+            with self.subTest(bad=bad),self.assertRaises(ValueError):
+                upload(tnt|bad)
+        with self.assertRaises(ValueError):
+            upload(tnt,'CNBC')
+        with self.assertRaises(ValueError):
+            upload(standard|dict(hold15Correct=1,flags=1,softFlags=1))
+        upload(tnt)
+        upload(standard,uid='b')
+        with sqlite3.connect(nightly.ROOT/'stats.sqlite') as db:
+            rows=[json.loads(m) for m, in db.execute('SELECT metrics FROM batches')]
+        report='\n'.join(nightly.summarize(rows,[]))
+        self.assertIn('Playback 3.0 min',report)
+        first,second=report.split('## v5.5 · TNT Conservative live comparison')
+        self.assertIn('## v5.5 · Break Hold 15s live comparison',first)
+        self.assertIn('Same uploads only · 2.0 min',first)
+        self.assertIn('Same uploads only · 1.0 min',second)
+        self.assertIn('Production (TNT Conservative) | 0.0 | 0.0 | 0.0 | 0 | 0/1 |',second)
+        self.assertIn('Break Hold 15s | 15.0 | 15.0 | 0.0 | 0 | 1/1 |',second)
+        self.assertNotIn('v5.4.3 comparison',report)
+
+    def test_tnt_snapshot_preserves_live_decision_and_break_hold_comparison(self):
+        f=self.example_flag()
+        f.update(liveMode='conservative',hold=False,player=0,override='auto')
+        for name in nightly.MODES55:
+            f['modes'].setdefault(name,dict(f['modes']['production']))
+        f['modes']['adaptiveSports'].update(reason='SPORTS_TRACKING',threshold=12,score=24)
+        f['modes']['hold15'].update(mute=True,reason='HOLD_WAIT',lock=14)
+        f['modes']['commentaryGuard'].update(reason='COMMENTARY_RETURN')
+        nightly.validate_snapshot(f,self.stamp,'TNT')
+        text='\n'.join(nightly.flag_lines(f))
+        self.assertIn('Production (TNT Conservative) | play | no',text)
+        self.assertIn('Break Hold 15s | mute | yes',text)
+        with self.assertRaises(ValueError):
+            nightly.validate_snapshot(f,self.stamp,'ABC')
+        for mode in ('hold15','anything',None):
+            with self.assertRaises(ValueError):
+                nightly.validate_snapshot(f|dict(liveMode=mode),self.stamp,'TNT')
+        f.update(kind='cutout',expected='show',player=1,endedAt=f['at']-100,
+                 durationMs=2000,mutedMs=dict.fromkeys(nightly.MODES55,0))
+        f['mutedMs'].update(hold15=2000,production=2000,conservative=2000,adaptive=2000)
+        for name in ('production','conservative'):
+            f['modes'][name].update(mute=True,reason='AD_LOCK',threshold=70,lock=4)
+        nightly.validate_snapshot(f,self.stamp,'TNT')
+        f['mutedMs']['conservative']=1500
+        with self.assertRaises(ValueError):
+            nightly.validate_snapshot(f,self.stamp,'TNT')
+
     def test_player_return_can_be_reported_before_the_detector_releases(self):
         self.metrics = dict.fromkeys(nightly.FIELDS + nightly.STATUS_FIELDS + nightly.ACTIVITY_FIELDS +
                                      nightly.HOLD_FIELDS + nightly.FIELDS548, 0)
