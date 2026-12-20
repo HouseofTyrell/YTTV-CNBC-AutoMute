@@ -1,0 +1,248 @@
+"""Version 1 numeric decision traces. No captions or raw media are accepted."""
+from collections import defaultdict
+from itertools import product
+import json
+import re
+
+SIGNALS = 'domAdShowing hardPhrase breakCue brandDetected adContext ctaDetected offerDetected urlOrPhone textFeatures caseShift imperativeVoice shortPunchyLines captionLoss captionGapReturn captionBottomed testimonialAd programAllow returnFromBreak anchorName guestIntro segmentName speakerMarker conversational correction mildGate'.split()
+REASONS = 'START_PLAYER START_REPEAT corroborated CC_EXTENSION HOLD_WAIT HOLD_CONFIRMED HOLD_TIMEOUT PLAYER_AD AD_LOCK CC_UNAVAILABLE returnFromBreak programAllow correction anchorOrSpeaker CONFIDENCE_HIGH PROGRAM_QUORUM_MET CHECKING_RETURN CHECKING_AD LOW_CONFIDENCE'.split()
+# Flags, in bit order, followed by the prediction mask in the userscript's modes order.
+BITS = ('fresh newLine unavailable mild captions bottom playByPlay fingerprint manual paused '
+        'unmuteOverride muteOverride active requestedMute startLive conservativeLive playerMarker').split()
+MODES = ('production aggressive conservative adaptive breakHold legacy516 legacy520 hold30 '
+         'confirmedBreak adaptiveSports commentaryGuard hold15 adEvidence breakStart').split()
+MAX_GAP = 2500
+
+
+def initialize(db):
+    db.execute("""CREATE TABLE IF NOT EXISTS traces(
+        source TEXT NOT NULL, channel TEXT NOT NULL, sid TEXT NOT NULL, seq INTEGER NOT NULL,
+        start INTEGER NOT NULL, end INTEGER NOT NULL, version INTEGER NOT NULL, frames TEXT NOT NULL,
+        PRIMARY KEY(source,sid,seq)) WITHOUT ROWID""")
+    db.execute('CREATE INDEX IF NOT EXISTS trace_time ON traces(end)')
+
+
+def valid_ref(ref):
+    return (type(ref) is list and len(ref)==3 and type(ref[0]) is str and
+            re.fullmatch('[0-9a-f]{16}', ref[0]) is not None and
+            type(ref[1]) is int and 0<=ref[1]<2**31 and type(ref[2]) is int and 0<=ref[2]<128)
+
+
+def accept(db, source, channel, stamp, packet):
+    if type(packet) is not dict or set(packet) != {'v','sid','seq','start','rows'}:
+        raise ValueError()
+    sid,seq,start,rows = (packet[k] for k in ('sid','seq','start','rows'))
+    if (type(packet['v']) is not int or packet['v']!=1 or not valid_ref([sid,seq,0]) or
+            type(start) is not int or type(rows) is not list or not 1<=len(rows)<=128):
+        raise ValueError()
+    # Offset, flags, score, live threshold, caption gap, lock, votes, rolling
+    # caption count, production reason, predictions, then (signal ID, weight).
+    limits=(60000,131071,100,100,60000,120,6,41,len(REASONS)-1,(1<<len(MODES))-1)
+    prev=0
+    for i,row in enumerate(rows):
+        if (type(row) is not list or not 10<=len(row)<=10+2*len(SIGNALS) or len(row)%2 or
+                any(type(v) is not int for v in row) or
+                any(not 0<=v<=limit for v,limit in zip(row,limits)) or
+                (i==0 and row[0]!=0) or not 0<=row[0]-prev<=MAX_GAP):
+            raise ValueError()
+        ids=row[10::2]
+        live=(row[1]>>14)&3
+        live_index=(11,13,2)[live] if live<3 else None
+        if (live_index is None or (live and channel!='TNT') or
+                row[9]&1 != (row[9]>>live_index)&1 or
+                len(ids)!=len(set(ids)) or any(not 0<=n<len(SIGNALS) for n in ids) or
+                any(not -100<=w<=10000 for w in row[11::2])):
+            raise ValueError()
+        prev=row[0]
+    end=start+prev
+    if end//1000!=stamp:
+        raise ValueError()
+    db.execute('INSERT OR IGNORE INTO traces VALUES(?,?,?,?,?,?,?,?)',
+               (source,channel,sid,seq,start,end,1,json.dumps(rows,separators=(',',':'))))
+
+
+# Offline hypotheses use observed signal weights, never recorded mute decisions,
+# post-click locks or the flag label as an input. These are not exact reruns of
+# the browser scorer. Some weights themselves depend on prior detector state.
+GRID=list(product((60,65,70,75),(0,900),(0,6000,15000,30000),('score','supported')))
+
+
+def evidence(row):
+    signals={SIGNALS[i]:w for i,w in zip(row[10::2],row[11::2]) if SIGNALS[i]!='correction'}
+    flags=row[1]
+    direct='domAdShowing' in signals or bool(flags&65536)
+    explicit='hardPhrase' in signals or 'breakCue' in signals
+    sale=('urlOrPhone' in signals and
+          ('ctaDetected' in signals or 'offerDetected' in signals or 'adContext' in signals))
+    support=sale or any(k in signals for k in ('brandDetected','offerDetected','ctaDetected','adContext','urlOrPhone'))
+    program='returnFromBreak' in signals or (flags&64 and flags&1 and not support)
+    score=50+sum(signals.values())
+    if flags&4:
+        score=-1
+    return direct,explicit,sale,support,program,score
+
+
+class Run:
+    def __init__(self, config=None):
+        self.config=config
+        self.muted_ms=self.short=self.starts=0
+        self.labels=[]
+        self.reset()
+
+    def reset(self):
+        self.since=self.first=self.until=None
+        self.on=False
+
+    def step(self, at, dt, signals, live, label):
+        if self.on:
+            self.muted_ms+=dt
+        if self.config is None:
+            on=live
+        else:
+            threshold,dwell,hold,gate=self.config
+            direct,explicit,sale,support,program,score=signals
+            if direct or explicit or sale:
+                on=True
+                self.first=None
+                self.until=at+hold
+            elif program:
+                on=False
+                self.first=self.until=None
+            elif score>=threshold and (gate=='score' or support):
+                if self.first is None:
+                    self.first=at
+                on=at-self.first>=dwell or (self.until is not None and at<self.until)
+                if at-self.first>=dwell:
+                    self.until=at+hold
+            else:
+                self.first=None
+                on=self.until is not None and at<self.until
+        if on and not self.on:
+            self.starts+=1
+            self.since=at
+        elif self.on and not on and 0<at-self.since<=3000:
+            self.short+=1
+        self.on=on
+        if label is not None:
+            self.labels.append((at,label,on==label))
+
+    def name(self):
+        if not self.config:
+            return 'Recorded live detector'
+        threshold,dwell,hold,gate=self.config
+        return f'{gate} · {threshold} · {dwell/1000:g}s · {hold/1000:g}s'
+
+    def results(self, lo=0, hi=2**63):
+        counts=[0,0,0,0]
+        for at,ad,correct in self.labels:
+            if lo<=at<hi:
+                i=0 if ad else 2
+                counts[i]+=int(correct)
+                counts[i+1]+=1
+        return counts
+
+
+def compare(db,source,channel,lo,hi):
+    # Index explicit labels by the exact pre-feedback frame. Late cutout clicks
+    # reference the earlier muted sample, including across packet boundaries.
+    labels=defaultdict(list)
+    for raw, in db.execute('SELECT payload FROM snapshots WHERE source=? AND channel=? AND stamp BETWEEN ? AND ?',
+                           (source,channel,lo//1000,hi//1000+64)):
+        f=json.loads(raw)
+        if 'frame' not in f or f['age']<0 or f['override'] not in ('auto','manual'):
+            continue
+        at=f.get('endedAt',f['at'])-f['age']
+        if lo<=at<hi:
+            labels[tuple(f['frame'])].append((at,f['expected']=='ad',f['modes']['production']['mute']))
+    runs=[Run()]+[Run(c) for c in GRID]
+    last=None
+    samples=span=segments=manual=active=0
+    for sid,seq,start,raw in db.execute(
+            'SELECT sid,seq,start,frames FROM traces WHERE source=? AND channel=? AND end>=? AND start<? ORDER BY sid,seq',
+            (source,channel,lo,hi)):
+        for i,row in enumerate(json.loads(raw)):
+            at=start+row[0]
+            if not lo<=at<hi:
+                continue
+            live=bool(row[9]&1)
+            dt=at-last[2] if last else 0
+            if not last or last[:2]!=(sid,seq if i else seq-1) or not 0<=dt<=MAX_GAP:
+                segments+=1
+                dt=0
+                for r in runs:
+                    r.reset()
+            if dt:
+                span+=dt
+                if last[3]&256:
+                    manual+=dt
+                if last[3]&4096:
+                    active+=dt
+            last=(sid,seq,at,row[1])
+            samples+=1
+            marks=set(labels.get((sid,seq,i),()))
+            label=None
+            if len(marks)==1:
+                t,ad,muted=next(iter(marks))
+                if t==at and muted==live:
+                    label=ad
+            inputs=evidence(row)
+            for r in runs:
+                r.step(at,dt,inputs,live,label)
+    return runs,dict(samples=samples,span=span,segments=segments,manual=manual,active=active,
+                     unlinked=len(labels)-len(runs[0].labels))
+
+
+def summary(runs,stats):
+    live=runs[0]
+    samples=stats['samples']
+    lines=[f"{samples:,} decisions · {stats['span']/60000:.1f} min in {stats['segments']} continuous segments · "
+           f"{stats['manual']/60000:.1f} min manually muted · {stats['active']/60000:.1f} min active tuning",
+           f"{len(live.labels)} linked flag moments · {stats['unlinked']} unavailable or ambiguous references"]
+    times=sorted(t for t,_,_ in live.labels)
+    # Reserve later observations for checking the choice. Leave a two-minute
+    # gap so adjacent corrections from one break do not dominate both sides.
+    split=times[len(times)*2//3] if times else 0
+    stop=split-120000
+    def enough(result):
+        return result[1]>=2 and result[3]>=2
+    held_out=enough(live.results(hi=stop)) and enough(live.results(lo=split))
+    end=stop if held_out else 2**63
+    def rank(r):
+        a,n,s,m=r.results(hi=end)
+        return -(a/max(1,n)+s/max(1,m))/2
+    a,n,s,m=live.results(hi=end)
+    if not n or not m:
+        lines+=['No ranking yet. Both ad and show labels are needed.']
+    elif held_out:
+        lines+=['Ranked on earlier labels. Later labels are held out with a two-minute gap.']
+    else:
+        lines+=['Exploratory only. Too few separated ad and show labels for a later check.']
+    lines+=['','| Entry rule · score · wait · hold | Ad flags caught | Show flags audible | Later ads | Later shows | Mute (s) | Starts | ≤3s |',
+            '|---|---:|---:|---:|---:|---:|---:|---:|']
+    def rate(a,n):
+        return f'{a}/{n}' if n else '—'
+    candidates=sorted(runs[1:],key=rank) if n and m else runs[1:]
+    for r in [live]+candidates:
+        a,n,s,m=r.results(hi=end)
+        b,k,p,q=r.results(lo=split) if held_out else [0]*4
+        lines.append(f'| {r.name()} | {rate(a,n)} | {rate(s,m)} | {rate(b,k)} | {rate(p,q)} | '
+                     f'{r.muted_ms/1000:.1f} | {r.starts} | {r.short} |')
+    return lines
+
+
+def report(db,lo,hi,labels):
+    lines=['## Offline backtest', '',
+           f'{len(GRID)} simulated rules on recorded detector inputs. The live row includes effects of earlier corrections. '
+           'Simulations never use labels as inputs. Recorded signal weights can retain effects of earlier browser state.',
+           'Only explicit labels are scored. Flags select difficult moments and cannot measure overall accuracy. '
+           'Mute durations, starts and completed short intervals describe all observed playback, including passive time.',
+           'Ranking weights the ad and show match rates equally. Ties retain grid order. No changes are applied.']
+    pairs=db.execute('SELECT DISTINCT source,channel FROM traces WHERE end>=? AND start<? ORDER BY source,channel',
+                     (lo,hi)).fetchall()
+    for source,channel in pairs:
+        name=labels.get(source,'LAN '+source[:8])
+        lines+=['',f'### {name} · {channel}','']
+        lines+=summary(*compare(db,source,channel,lo,hi))
+    if not pairs:
+        lines+=['','No decision traces received in this period.']
+    return lines

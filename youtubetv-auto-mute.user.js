@@ -2,7 +2,7 @@
 // @name         YTTV Auto-Mute (v5.1.0)
 // @namespace    http://tampermonkey.net/
 // @description  Mute YouTube TV commercial breaks using captions and player signals. Includes optional start muted and local diagnostics.
-// @version      5.6.0
+// @version      5.7.0
 // @updateURL    https://raw.githubusercontent.com/HouseofTyrell/YTTV-CNBC-AutoMute/main/youtubetv-auto-mute.user.js
 // @downloadURL  https://raw.githubusercontent.com/HouseofTyrell/YTTV-CNBC-AutoMute/main/youtubetv-auto-mute.user.js
 // @match        https://tv.youtube.com/watch/*
@@ -94,6 +94,7 @@
     tntConservative:true,
     tntBreakStart:true,
     shadowMode:true,
+    replayLogging:true,
     learnCorrections:false,
     keepCaptions:false,
 
@@ -837,6 +838,9 @@
   // Keep @name, @namespace and pairKey stable across releases. Pairing is separate from preferences.
   const fpKey = 'yttv_fingerprints_1', pairKey = 'yttv_pair_1';
   const queueKey = 'yttv_outbox_1';
+  const replayKey = 'yttv_replay_outbox_1';
+  let replayRun=null, replayPacket=null, replayPending=[], replayBytes=0;
+  const replayRefs = new WeakMap();
   const library = new Map();
   let dirty = false;
   const storedPrints = kvGet(fpKey, []);
@@ -975,6 +979,7 @@
     sealMetrics();
     channel = next;
     liveMode = nextMode;
+    endReplay();
     opening = null;
     adWindow = null;
     guard = null;
@@ -1030,6 +1035,61 @@
   }
   let pair = hasGM_get ? kvGet(pairKey,'') : '';
   function paired() { return !!pair && S.shadowMode; }
+  const recordingReplay = () => paired() && S.replayLogging===true && !clearing;
+  // Wire format 1. Keep these numeric IDs stable across releases (analysis/replay.py).
+  const replaySignals = 'domAdShowing hardPhrase breakCue brandDetected adContext ctaDetected offerDetected urlOrPhone textFeatures caseShift imperativeVoice shortPunchyLines captionLoss captionGapReturn captionBottomed testimonialAd programAllow returnFromBreak anchorName guestIntro segmentName speakerMarker conversational correction mildGate'.split(' ');
+  const replayReasons = 'START_PLAYER START_REPEAT corroborated CC_EXTENSION HOLD_WAIT HOLD_CONFIRMED HOLD_TIMEOUT PLAYER_AD AD_LOCK CC_UNAVAILABLE returnFromBreak programAllow correction anchorOrSpeaker CONFIDENCE_HIGH PROGRAM_QUORUM_MET CHECKING_RETURN CHECKING_AD LOW_CONFIDENCE'.split(' ');
+  function sealReplay() {
+    if (!replayPacket) return;
+    replayPending.push(replayPacket);
+    if (replayPending.length>128) replayPending.shift();
+    replayPacket=null;
+  }
+  function endReplay() {
+    sealReplay();
+    replayRun=null;
+  }
+  function discardReplay(storage=true) {
+    replayPacket=replayRun=null;
+    replayPending=[];
+    if (storage) kvSet(replayKey,[]);
+  }
+  function captureReplay(sample, text, fresh, newLine, env, mild, decision) {
+    if (!recordingReplay()) return;
+    if (!sample) return endReplay();
+    const {at,rows,signals}=sample, p=rows.production;
+    if (replayRun && (at<replayRun.last || at-replayRun.last>2500)) endReplay();
+    if (!replayRun) replayRun={id:hex(crypto.getRandomValues(new Uint8Array(8))),seq:0};
+    const flags=[fresh,newLine,env.unavailable,mild,env.captionsExist,env.captionsBottomed,
+      playByPlay.test(text),matched,State.manualMuteActive,!State.enabled,
+      at<State.manualOverrideUntil,at<State.correctionMuteUntil,at<activeUntil,decision.shouldMute,
+      liveMode==='breakStart',liveMode==='conservative',
+      opening?.playerMarker].reduce((n,v,i)=>v?n|(1<<i):n,0);
+    const predictions=modes.reduce((n,name,i)=>rows[name].mute?n|(1<<i):n,0);
+    // Only numbers. Never serialize signal matches, caption text, fingerprints or player metadata.
+    const row=[0,flags,p.score,p.threshold,Math.min(60000,Math.max(0,env.noCcMs)),
+      p.lock,p.votes,rows.adaptiveSports.score,replayReasons.indexOf(p.reason),predictions];
+    for (const {source,weight} of signals) row.push(replaySignals.indexOf(source),weight);
+    if (row.some((v,i)=>!Number.isInteger(v) || (v<0 && (i<10 || i%2===0)))) {
+      endReplay();
+      return;
+    }
+    // Leave room for envelope, nonce, tag and hex encoding under 8192 bytes.
+    const size=JSON.stringify(row).length+6;
+    if (replayPacket && (replayBytes+size>3500 || at-replayPacket.trace.start>60000 ||
+        replayPacket.trace.rows.length>=128)) sealReplay();
+    if (!replayPacket) {
+      replayBytes=0;
+      replayPacket={channel,trace:{v:1,sid:replayRun.id,seq:replayRun.seq++,start:at,rows:[]}};
+    }
+    const trace=replayPacket.trace;
+    row[0]=at-trace.start;
+    replayRefs.set(rows,[trace.sid,trace.seq,trace.rows.length]);
+    trace.rows.push(row);
+    replayPacket.stamp=Math.floor(at/1000);
+    replayRun.last=at;
+    replayBytes+=size;
+  }
   let lastEvaluation = null, pendingFlags = [];
   function modeRecord(decision, score, threshold, state, bonus, now) {
     return {mute:decision.shouldMute, score, threshold, reason:decision.trigger || decision.reason,
@@ -1045,6 +1105,7 @@
     holds = Object.fromEntries(Object.keys(holdLimits).map(name => [name,{start:null,votes:0,last:null,muted:false}]));
   }
   function resetShadow(preserveLive=false) {
+    endReplay();
     endPrediction('settingsReset');
     sports = null;
     confirmed = null;
@@ -1421,7 +1482,8 @@
       }
     }
     if (now>=w.until) w.match = null;
-    const marker = !base.mute && extraPlayerAd(State.videoRef);
+    w.playerMarker = (!base.mute || recordingReplay()) && extraPlayerAd(State.videoRef);
+    const marker = !base.mute && w.playerMarker;
     const extra = !base.mute && (marker || now<w.until);
     if (extra && w.extraSince===null) {
       w.extraSince = now;
@@ -1478,6 +1540,7 @@
     predictionRun = muteRun = recentCutout = null;
   }
   function markPlayerReset(kind) {
+    endReplay();
     opening = null;
     adWindow = null;
     shortMute = null;
@@ -1745,6 +1808,8 @@
   }
   function recordSnapshot(snapshot) {
     if (paired()) {
+      const ref = recordingReplay() && replayRefs.get(snapshot.modes);
+      if (ref) snapshot.frame=ref;
       pendingFlags.push({channel, snapshot});
       setTimeout(()=>syncShadow(),250);
     }
@@ -1790,6 +1855,7 @@
     el.textContent = 'Channel · '+channel+(channelOverride?' (manual)':
       channel==='TNT' && lastTnt && Date.now()-lastTnt.at>1500?' (last seen on this watch)':' (auto)')+'\n'+
       'Live · '+modeLabel(liveMode)+' · threshold '+liveThreshold()+'\n'+
+      'Backtesting · '+(recordingReplay()?'Recording numeric signals':'Off')+'\n'+
       (S.shadowMode ? 'Session' : 'Off') + ' · ' + Math.round(totals.watched/1000) +
       's observed · ' + totals.matches + ' repeat hits · ' + totals.flags + ' flags\n' +
       'Manual hold ' + (State.manualMuteActive ? 'on' : 'off') + ' · ' +
@@ -1810,6 +1876,7 @@
     if (!paired() || sending || clearing) return;
     if (probe) refreshChannel(true);
     if (kvGet(pairKey,'') !== pair) {
+      discardReplay(false);
       pair = '';
       pendingSkips = [];
       sealed = [];
@@ -1833,26 +1900,43 @@
       pendingFlags = [];
       while (queue.length>288) queue.shift();
       kvSet(queueKey,queue);
-      if (!queue.length) return;
+      // Keep replay separate so it cannot evict flags or block later summaries.
+      let traces=[];
+      if (recordingReplay()) {
+        sealReplay();
+        traces=kvGet(replayKey,[]).filter(x=>x.stamp>=now-86300);
+        for (const item of replayPending) traces.push({id:hex(crypto.getRandomValues(new Uint8Array(16))),...item});
+        replayPending=[];
+        traces=traces.slice(-128);
+        kvSet(replayKey,traces);
+      }
+      if (!queue.length && !traces.length) return;
       const key = await crypto.subtle.importKey('raw',
         Uint8Array.from(activePair.match(/../g),x=>parseInt(x,16)), 'AES-GCM',false,['encrypt']);
       const enc = new TextEncoder();
-      for (let i=0; i<6 && queue.length; i++) {
-        const iv = crypto.getRandomValues(new Uint8Array(12));
-        const encrypted = await crypto.subtle.encrypt({name:'AES-GCM',iv,additionalData:enc.encode('yttv-1')},
-          key,enc.encode(JSON.stringify(queue[0])));
-        if (activePair !== pair || !paired() || clearing) return;
-        const ack = await new Promise((resolve,reject)=>GM_xmlhttpRequest({
-          method:'POST',url:'http://10.0.0.180:8769/v1',anonymous:true,redirect:'error',
-          timeout:8000,headers:{'Content-Type':'text/plain'},data:hex(iv)+hex(new Uint8Array(encrypted)),
-          onload:r=>resolve(r.status===200 ? r.responseText : ''), onerror:reject, ontimeout:reject,onabort:reject
-        }));
-        if (activePair !== pair || clearing) return;
-        if (ack !== queue[0].id) throw Error('No receipt');
-        queue.shift();
-        kvSet(queueKey,queue);
-      }
-      syncMessage = 'Received by server · '+nowStr();
+      const send = async (items,storage,limit) => {
+        const enabled = () => activePair===pair && paired() && !clearing && (storage!==replayKey || recordingReplay());
+        for (let i=0; i<limit && items.length; i++) {
+          if (!enabled()) return;
+          const iv = crypto.getRandomValues(new Uint8Array(12));
+          const encrypted = await crypto.subtle.encrypt({name:'AES-GCM',iv,additionalData:enc.encode('yttv-1')},
+            key,enc.encode(JSON.stringify(items[0])));
+          if (!enabled()) return;
+          const ack = await new Promise((resolve,reject)=>GM_xmlhttpRequest({
+            method:'POST',url:'http://10.0.0.180:8769/v1',anonymous:true,redirect:'error',
+            timeout:8000,headers:{'Content-Type':'text/plain'},data:hex(iv)+hex(new Uint8Array(encrypted)),
+            onload:r=>resolve(r.status===200 ? r.responseText : ''), onerror:reject, ontimeout:reject,onabort:reject
+          }));
+          if (!enabled()) return;
+          if (ack !== items[0].id) throw Error('No receipt');
+          items.shift();
+          kvSet(storage,items);
+        }
+      };
+      await send(queue,queueKey,6);
+      await send(traces,replayKey,32);
+      if (activePair===pair && paired() && !clearing)
+        syncMessage = (queue.length || traces.length ? 'Catching up · ' : 'Received by server · ')+nowStr();
     } catch {
       syncMessage = 'Upload pending · check key and LAN';
     } finally {
@@ -1869,6 +1953,7 @@
     const next = value.trim().toLowerCase();
     if (next && !/^[a-f0-9]{64}$/.test(next)) return alert('Invalid pairing key.');
     if (next !== pair) {
+      discardReplay();
       predictionRun = muteRun = recentCutout = null;
       pendingSkips = [];
       sealed = [];
@@ -1888,6 +1973,7 @@
   }, 2000);
   window.addEventListener('pagehide', () => {
     endPrediction('pageClosed');
+    endReplay();
     syncShadow();
   });
 
@@ -2165,7 +2251,7 @@
       _passiveFlushTimer = null;
       if (!clearing && _passiveDirty) {
         kvSet(PASSIVE_LOG_KEY, State.passiveLog);
-        kvSet(PASSIVE_META_KEY, { sessionStart: State.passiveSessionStart, version: '5.6.0' });
+        kvSet(PASSIVE_META_KEY, { sessionStart: State.passiveSessionStart, version: '5.7.0' });
         _passiveDirty = false;
       }
     }, 10000);
@@ -2186,7 +2272,7 @@
       .filter(r => r.event === 'boundary')
       .map(r => ({ type: r.type, t: r.t, trigger: r.trigger }));
     const report = {
-      version: '5.6.0',
+      version: '5.7.0',
       format: 'passive_log',
       sessionStart: new Date(State.passiveSessionStart).toISOString(),
       savedAt: new Date().toISOString(),
@@ -2204,7 +2290,7 @@
     const pad = n => String(n).padStart(2, '0');
     const d = new Date(State.passiveSessionStart);
     const n = new Date();
-    const name = `yttp_passive_${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}-${pad(n.getHours())}${pad(n.getMinutes())}_v5.6.0.json`;
+    const name = `yttp_passive_${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}-${pad(n.getHours())}${pad(n.getMinutes())}_v5.7.0.json`;
     downloadText(name, JSON.stringify(report, null, 2));
     log('Passive log auto-saved:', name, `(${State.passiveLog.length} entries)`);
   }
@@ -2683,6 +2769,8 @@
       t < State.manualOverrideUntil ? 'MANUAL_OVERRIDE' :
       t < State.correctionMuteUntil ? 'FLAG_MUTE' : null;
     const decision = reason ? {shouldMute: State.manualMuteActive || reason === 'FLAG_MUTE', reason, virtualReason: automatic.reason} : automatic;
+    try { captureReplay(sample,ccText,fresh,newLine,env,allMild,decision); }
+    catch (error) { endReplay(); log('Replay frame skipped',error); }
 
     // Store last signals for feedback system
     State.lastSignals = signals;
@@ -2735,6 +2823,7 @@
     if (State.manualMuteActive) holdManualMute(video);
     else reconcileAudio();
     if (video.paused || video.seeking || video.readyState < 2) {
+      endReplay();
       if (video.paused && !(muteRun?.reset === 'player' && video.readyState < 2)) blockCutout('paused');
       else markPlayerReset(video.seeking ? 'seek' : 'buffer');
       previous = null;
@@ -3253,7 +3342,7 @@
     const flags = State.tuningFlags;
     const mutedCount = snaps.filter(s => s.autoMuted).length;
     const report = {
-      version: '5.6.0',
+      version: '5.7.0',
       reportType: 'tuning_session',
       sessionId: 'tuning-' + new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19),
       startTime: new Date(State.tuningStartMs).toISOString(),
@@ -3299,6 +3388,7 @@
     { id:'tntConservative', tab:'general', type:'checkbox', label:'Use Conservative on TNT (+5 threshold, no 15s hold)' },
     { id:'tntBreakStart', tab:'general', type:'checkbox', label:'Add Break Start to Conservative on TNT' },
     { id:'shadowMode', tab:'actions', type:'checkbox', label:'Compare shadow decisions and learn fingerprints locally' },
+    { id:'replayLogging', tab:'actions', type:'checkbox', label:'Send numeric signals and timing for offline backtesting when paired' },
     { id:'learnCorrections', tab:'actions', type:'checkbox', label:'Use exact caption matches from my corrections' },
     { id:'keepCaptions', tab:'actions', type:'checkbox', label:'Save caption history locally' },
     { id:'showTuningUI', tab:'actions', type:'checkbox', label:'Show correction and flag buttons over video' },
@@ -3483,7 +3573,7 @@
 
     panel.innerHTML = _html(`
       <div style="display:flex;align-items:center;gap:8px;padding:10px 12px;border-bottom:1px solid #333;">
-        <div style="font-weight:600;font-size:14px;">YTTV Auto-Mute v5.6.0 — Settings</div>
+        <div style="font-weight:600;font-size:14px;">YTTV Auto-Mute v5.7.0 — Settings</div>
         <div style="margin-left:auto;display:flex;gap:8px;">
           <button id="yttp-save" style="${btnS}">Save & Apply</button>
           <button id="yttp-close" style="${btnS};background:#444">Close</button>
@@ -3553,7 +3643,7 @@
       r.readAsText(f);
     };
     panel.querySelector('#refreshDetection').onclick = () => {
-      const USER_PREFS = ['startMuted','tntConservative','tntBreakStart','shadowMode','learnCorrections','keepCaptions','useTrueMute','debug','showTuningUI','hideCaptions','showHUD','hudAutoOnMute','showConfidenceMeter','showHudSlider','confidenceMeterStyle','confidenceThreshold','hudAutoDelayMs','hudFadeMs','hudSlidePx','captionLogLimit','volumeRampMs','passiveLogging'];
+      const USER_PREFS = ['startMuted','tntConservative','tntBreakStart','shadowMode','replayLogging','learnCorrections','keepCaptions','useTrueMute','debug','showTuningUI','hideCaptions','showHUD','hudAutoOnMute','showConfidenceMeter','showHudSlider','confidenceMeterStyle','confidenceThreshold','hudAutoDelayMs','hudFadeMs','hudSlidePx','captionLogLimit','volumeRampMs','passiveLogging'];
       const preserved = {};
       USER_PREFS.forEach(k => { if (k in S) preserved[k] = S[k]; });
       S = { ...DEFAULTS, ...preserved };
@@ -3609,6 +3699,7 @@
   function applySettings(restart=false) {
     if (NS.hudEl) NS.hudEl.style.transition=`opacity ${S.hudFadeMs|0}ms ease, transform ${S.hudFadeMs|0}ms ease`;
     if (restart) {
+      if (!recordingReplay()) discardReplay();
       const priorMode = liveMode;
       setChannel(channel);
       resetShadow(true);
@@ -3647,7 +3738,7 @@
       State.passiveSessionStart = Date.now();
       State.passiveLog = [];
     }
-    passiveEvent('session_start', { version: '5.6.0', url: location.href });
+    passiveEvent('session_start', { version: '5.7.0', url: location.href });
     schedulePassiveFlush();
   }
   startPassiveSaveTimer();
@@ -3664,9 +3755,9 @@
     if (S.passiveLogging) {
       passiveEvent('session_end');
       kvSet(PASSIVE_LOG_KEY, State.passiveLog);
-      kvSet(PASSIVE_META_KEY, { sessionStart: State.passiveSessionStart, version: '5.6.0' });
+      kvSet(PASSIVE_META_KEY, { sessionStart: State.passiveSessionStart, version: '5.7.0' });
       passiveAutoSave();
     }
   });
-  log('Booted v5.6.0',{signals:SignalCollector.signals.length,phraseCategories:Object.keys(PhraseIndex.lists).length,confidenceThreshold:S.confidenceThreshold,hideCaptions:S.hideCaptions,confidenceMeter:S.showConfidenceMeter,hudSlider:S.showHudSlider});
+  log('Booted v5.7.0',{signals:SignalCollector.signals.length,phraseCategories:Object.keys(PhraseIndex.lists).length,confidenceThreshold:S.confidenceThreshold,hideCaptions:S.hideCaptions,confidenceMeter:S.showConfidenceMeter,hudSlider:S.showHudSlider});
 })();

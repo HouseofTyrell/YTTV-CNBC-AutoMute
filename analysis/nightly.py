@@ -9,11 +9,19 @@ from pathlib import Path
 import re
 import secrets
 import sqlite3
+import sys
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+# The service runs under python -I, which omits the script directory.
+if __package__:
+    from . import replay
+else:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import replay
 
 ROOT = Path(os.getenv('YTTV_HOME', Path.home() / '.local/share/yttv'))
 MODES = ['production', 'aggressive', 'conservative', 'adaptive']
@@ -152,6 +160,11 @@ def validate_snapshot(s, stamp, channel='Unknown'):
 
     cutout = isinstance(s, dict) and s.get('kind') == 'cutout'
     fields = set('at kind expected reviewing hold player override age modes signals'.split())
+    if isinstance(s, dict) and 'frame' in s:
+        fields.add('frame')
+        if (not replay.valid_ref(s['frame']) or not isinstance(s.get('modes'),dict) or
+                set(s['modes'])!=set(MODES56) or 'liveMode' not in s):
+            raise ValueError()
     if isinstance(s, dict) and 'liveMode' in s:
         fields.add('liveMode')
         if s['liveMode'] not in ('conservative','hold15','breakStart') or (s['liveMode']!='hold15' and channel!='TNT'):
@@ -325,6 +338,7 @@ def initialize():
         with key.open('x') as f:
             f.write(secrets.token_hex(32) + '\n')
     with sqlite3.connect(ROOT / 'stats.sqlite') as db:
+        replay.initialize(db)
         db.execute('CREATE TABLE IF NOT EXISTS snapshots(id TEXT PRIMARY KEY, stamp INTEGER, payload TEXT)')
         db.execute('CREATE INDEX IF NOT EXISTS snapshot_time ON snapshots(stamp)')
         db.execute('CREATE TABLE IF NOT EXISTS batches(id TEXT PRIMARY KEY, stamp INTEGER, metrics TEXT)')
@@ -351,13 +365,17 @@ def accept(data, address=None):
     channel = batch.pop('channel', 'Unknown')
     if not isinstance(channel, str) or channel not in CHANNELS:
         raise ValueError()
-    if set(batch) not in ({'id','stamp','metrics'}, {'id','stamp','snapshot'}):
+    if set(batch) not in ({'id','stamp','metrics'}, {'id','stamp','snapshot'}, {'id','stamp','trace'}):
         raise ValueError()
     uid, stamp, counts = batch['id'], batch['stamp'], batch.get('metrics')
     if not isinstance(uid, str) or not re.fullmatch('[a-f0-9]{32}', uid):
         raise ValueError()
     if type(stamp) is not int or not -60 <= time.time() - stamp <= 86400:
         raise ValueError()
+    if 'trace' in batch:
+        with sqlite3.connect(ROOT / 'stats.sqlite') as db:
+            replay.accept(db,source_id(address),channel,stamp,batch['trace'])
+        return uid
     if 'snapshot' in batch:
         validate_snapshot(batch['snapshot'], stamp, channel)
         with sqlite3.connect(ROOT / 'stats.sqlite') as db:
@@ -515,6 +533,12 @@ class Server(HTTPServer):
         return ipaddress.ip_address(address[0]) in self.network
 
 
+def backtest(start,end):
+    with sqlite3.connect((ROOT / 'stats.sqlite').as_uri()+'?mode=ro',uri=True) as db:
+        db.execute('BEGIN')
+        return replay.report(db,int(start.timestamp()*1000),int(end.timestamp()*1000),source_labels())
+
+
 def report(now=None):
     now = now or dt.datetime.now()
     end = now.replace(hour=2, minute=0, second=0, microsecond=0)
@@ -541,6 +565,7 @@ def report(now=None):
                     channel_flags.setdefault(channel, []).append((source,item))
         db.execute('DELETE FROM snapshots WHERE stamp < ?', (time.time() - 31*86400,))
         db.execute('DELETE FROM batches WHERE stamp < ?', (time.time() - 31*86400,))
+        db.execute('DELETE FROM traces WHERE end < ?', ((time.time() - 7*86400)*1000,))
     reports = ROOT / 'reports'
     reports.mkdir(exist_ok=True)
     title = f'# Auto-Mute · {start:%Y-%m-%d %H:%M} to {end:%Y-%m-%d %H:%M} local time'
@@ -575,6 +600,7 @@ def report(now=None):
     out += ['', '## Combined playback', ''] + summarize(chronological,
                             [(label(src)+' · '+ch, snap) for src in sources for ch,snap in snapshots.get(src, [])],
                             skip_rows())
+    out += [''] + backtest(start,end)
     content = '\n'.join(out) + '\n'
     for name in (f'{end.date()}.md', 'latest.md'):
         (reports / name).write_text(content)
@@ -744,9 +770,16 @@ def summarize(batches, snapshots, skips=()):
 if __name__ == '__main__':
     os.umask(0o077)
     parser = argparse.ArgumentParser()
-    parser.add_argument('action', choices=['init','serve','report'])
+    parser.add_argument('action', choices=['init','serve','report','backtest'])
+    parser.add_argument('--hours',type=float,default=24)
     parser.add_argument('--bind', default='127.0.0.1')
     args = parser.parse_args()
+    if args.action == 'backtest':
+        if not 0<args.hours<=168:
+            parser.error('Choose a window of up to 168 hours')
+        end=dt.datetime.now()
+        print('\n'.join(backtest(end-dt.timedelta(hours=args.hours),end)))
+        sys.exit(0)
     initialize()
     if args.action == 'report':
         print(report())

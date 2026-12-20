@@ -31,6 +31,99 @@ class Nightly(unittest.TestCase):
         msg = dict(id='a'*32, stamp=self.stamp, metrics=self.metrics)
         return iv + AESGCM(self.key).encrypt(iv, json.dumps(msg).encode(), b'yttv-1')
 
+    def replay_packet(self,trace,uid='1',channel='TNT'):
+        iv=os.urandom(12)
+        msg=dict(id=uid*32,stamp=self.stamp,channel=channel,trace=trace)
+        return iv+AESGCM(self.key).encrypt(iv,json.dumps(msg).encode(),b'yttv-1')
+
+    def trace(self):
+        # Offset, input flags, score, threshold, gap, lock, votes, rolls, reason, predictions, cues.
+        return dict(v=1,sid='e'*16,seq=0,start=self.stamp*1000-1000,
+                    rows=[[0,17,60,65,0,0,0,5,17,0,14,10],
+                          [1100,17,60,65,0,0,0,6,17,0,14,10]])
+
+    def test_strict_replay_packets_and_duplicate_delivery(self):
+        t=self.trace()
+        for bad in [dict(v=2),dict(sid='private caption'),dict(seq=-1),dict(start=0),dict(rows=[]),
+                    dict(text='private'),dict(rows=t['rows']*65),dict(rows=[t['rows'][0]+[14,10]]),
+                    dict(rows=[t['rows'][0]+[99,1]]),dict(rows=[t['rows'][0]+[3,False]]),
+                    dict(rows=[t['rows'][0]+[3,'example.com']]),dict(rows=[t['rows'][0]+[2]]),
+                    dict(rows=[t['rows'][0],[4000]+t['rows'][1][1:]])]:
+            with self.subTest(bad=bad),self.assertRaises(ValueError):
+                nightly.accept(self.replay_packet(t|bad))
+        for _ in range(2):
+            nightly.accept(self.replay_packet(t))
+        with sqlite3.connect(nightly.ROOT/'stats.sqlite') as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM traces').fetchone()[0],1)
+            db.execute('UPDATE traces SET end=0')
+        nightly.report()
+        with sqlite3.connect(nightly.ROOT/'stats.sqlite') as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM traces').fetchone()[0],0)
+
+    def test_replay_uses_precise_pre_feedback_sample_and_never_treats_silence_as_a_label(self):
+        trace=self.trace()
+        f=self.example_flag()
+        f.update(liveMode='hold15',frame=[trace['sid'],0,1],age=23,override='auto',hold=False)
+        for name in nightly.MODES56:
+            f['modes'].setdefault(name,dict(f['modes']['production']))
+        f['modes']['adaptiveSports'].update(reason='SPORTS_TRACKING',threshold=12,score=24)
+        for bad in [[trace['sid'],0,128],['bad',0,1],[trace['sid'],False,0]]:
+            with self.assertRaises(ValueError):
+                nightly.accept(self.flag_packet(f|dict(frame=bad)))
+        nightly.accept(self.flag_packet(f))
+        nightly.accept(self.replay_packet(trace,channel='Unknown'))
+        lo=trace['start']
+        with sqlite3.connect(nightly.ROOT/'stats.sqlite') as db:
+            def compare():
+                return nightly.replay.compare(db,'unassigned','Unknown',lo,lo+5000)
+            runs,stats=compare()
+            self.assertEqual(stats['samples'],2)
+            self.assertEqual(stats['span'],1100)
+            self.assertEqual(stats['unlinked'],0)
+            self.assertEqual(runs[0].results(),[0,1,0,0])
+            self.assertEqual(runs[1].results(),[1,1,0,0])
+            self.assertEqual(runs[2].results(),[0,1,0,0])
+            self.assertIn('No ranking yet',' '.join(nightly.replay.summary(runs,stats)))
+            self.assertEqual(nightly.replay.compare(db,'unassigned','TNT',lo,lo+5000)[1]['samples'],0)
+            old=[(r.starts,r.muted_ms) for r in runs]
+            db.execute('UPDATE snapshots SET payload=?',(json.dumps(f|dict(expected='show')),))
+            self.assertEqual(old,[(r.starts,r.muted_ms) for r in compare()[0]])
+            db.execute('UPDATE snapshots SET payload=?',(json.dumps(f|dict(age=24)),))
+            runs,stats=compare()
+            self.assertEqual(stats['unlinked'],1)
+            self.assertFalse(any(r.labels for r in runs))
+
+    def test_replay_holds_never_bridge_a_missing_chunk_or_changed_session(self):
+        trace=self.trace()
+        trace['rows'][1][-2:]=[1,40]
+        nightly.accept(self.replay_packet(trace))
+        second=self.trace()|dict(seq=2,start=trace['start']+1200,rows=[[0,17,50,65,0,0,0,0,18,0]])
+        nightly.accept(self.replay_packet(second,'2'))
+        with sqlite3.connect(nightly.ROOT/'stats.sqlite') as db:
+            def compare():
+                return nightly.replay.compare(db,'unassigned','TNT',trace['start'],trace['start']+4000)
+            runs,stats=compare()
+            self.assertEqual(stats['segments'],2)
+            self.assertFalse(runs[-1].on)
+            db.execute('UPDATE traces SET seq=1 WHERE seq=2')
+            runs,stats=compare()
+            self.assertEqual(stats['segments'],1)
+            self.assertTrue(runs[-1].on)
+            db.execute('UPDATE traces SET sid=? WHERE seq=1',('f'*16,))
+            self.assertEqual(compare()[1]['segments'],2)
+
+    def test_later_flags_are_excluded_from_ranking(self):
+        live=nightly.replay.Run()
+        a,b=[nightly.replay.Run(g) for g in nightly.replay.GRID[:2]]
+        for i in range(18):
+            for run in [live,a,b]:
+                run.labels.append((100000*i,bool(i%2),run is a if i<12 else run is b))
+        stats=dict(span=1,manual=0,active=0,samples=18,segments=1,unlinked=0)
+        lines=nightly.replay.summary([live,b,a],stats)
+        self.assertIn('held out',' '.join(lines))
+        self.assertIn(a.name(),lines[-2])
+        self.assertIn('0/3 | 0/3',lines[-2])
+
     def test_retries_are_idempotent(self):
         nightly.accept(self.packet())
         nightly.accept(self.packet())

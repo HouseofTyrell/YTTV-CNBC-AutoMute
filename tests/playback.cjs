@@ -251,7 +251,8 @@ test('encryption, retry, receipt, no text and no upload before pairing',async t=
   for(let i=0;i<100 && !packets.length;i++) await new Promise(r=>setTimeout(r,5));
   p.step(recurring);p.step("back after this");p.step("and we are back");
   await w.api.syncShadow();
-  assert.equal(packets.length,3);
+  assert.equal(packets.length,4);
+  assert.equal(packets[3].trace.rows.length,3);
   assert.equal(packets[0].id,packets[1].id);
   assert.ok(packets[2].metrics.watched>0);
   assert.equal(p.video.muted,true);
@@ -262,10 +263,13 @@ test('encryption, retry, receipt, no text and no upload before pairing',async t=
   p.ui.softFlagBtn.click();p.ui.flagBtn.click();
   p.ui.muteBtn.click();p.step();
   await w.api.syncShadow(true);
-  const next=packets[3].metrics;
-  assert.deepEqual(packets.slice(4).map(p=>p.snapshot.kind),["flag","correction"]);
-  assert.ok(packets[4].snapshot.hold);
-  assert.equal(packets[4].snapshot.override,"manual");
+  const next=packets[4].metrics;
+  assert.deepEqual(packets.filter(p=>p.snapshot).map(p=>p.snapshot.kind),["flag","correction"]);
+  assert.ok(packets[5].snapshot.hold);
+  assert.equal(packets[5].snapshot.override,"manual");
+  assert.deepEqual(packets[5].snapshot.frame,[packets[3].trace.sid,0,2]);
+  assert.equal(packets[3].trace.rows[0][1]&256,256);
+  assert.equal(p.saved.yttv_replay_outbox_1.length,0);
   assert.ok(!JSON.stringify(packets).includes("and we are back"));
   assert.equal(m.activeTuning,0);assert.equal(next.activeTuning,1);assert.equal(next.activeMs,150);
   assert.equal(next.manualHold,0);assert.equal(next.flags,2);
@@ -1281,6 +1285,50 @@ function cutoutPlayer(t,options={},initial={}) {
   }
   return {...p,advance,replace,container,summaries};
 }
+
+test('replay splits on discontinuities, excludes text and keeps a delayed cutout on its last muted frame',async t=>{
+  const p=cutoutPlayer(t,{volumeRampMs:0});
+  p.container.classList.add('ad-interrupting');
+  p.advance('private example.com text');
+  await p.w.api.syncShadow();
+  const packet=p.saved.yttv_replay_outbox_1.at(-1);
+  const ref=[packet.trace.sid,packet.trace.seq,packet.trace.rows.length-1];
+  p.container.classList.remove('ad-interrupting');
+  p.advance('ordinary words');
+  p.advance('fresh speech');
+  p.ui.cutoutBtn.click();
+  p.advance('ordinary words',3000);
+  p.container.dataset.networkName='ABC';
+  p.advance('other words');
+  await p.w.api.syncShadow();
+  assert.deepEqual(Array.from(p.saved.yttv_outbox_1.find(x=>x.snapshot).snapshot.frame),ref);
+  const packets=p.saved.yttv_replay_outbox_1.filter(x=>x.channel!=='Unknown');
+  assert.equal(new Set(packets.map(x=>x.trace.sid)).size,3);
+  assert.equal(packets.at(-1).channel,'ABC');
+  assert.ok(!JSON.stringify(packets).includes('example'));
+  assert.ok(packets.every(p=>p.trace.rows.every(r=>r.every(Number.isInteger))));
+  p.ui.settingsBtn.click();
+  p.d.querySelector('#replayLogging').click();
+  p.d.querySelector('#yttp-save').click();
+  p.advance('other speech');
+  await p.w.api.syncShadow();
+  assert.equal(p.saved.yttv_replay_outbox_1.length,0);
+  assert.ok(p.saved.yttv_outbox_1.some(x=>x.metrics));
+});
+
+test('busy replay streams fit the LAN packet limit and retain every tick across chunks',async t=>{
+  const p=cutoutPlayer(t);
+  for(let i=0;i<550;i++)p.advance('>> visit example.com and get a quote for only $49 now '+i,100);
+  await p.w.api.syncShadow();
+  const packets=p.saved.yttv_replay_outbox_1.filter(x=>x.channel!=='Unknown');
+  assert.ok(packets.length>3);
+  assert.equal(packets.reduce((n,x)=>n+x.trace.rows.length,0),551);
+  for(const [i,p] of packets.entries()){
+    assert.equal(p.trace.seq,i);
+    assert.equal(p.trace.sid,packets[0].trace.sid);
+    assert.ok(2*(Buffer.byteLength(JSON.stringify(p))+28)<=8192);
+  }
+});
 
 test('Break Start handles ad controls on TNT, skips unrelated UI and keeps Conservative independent',async t=>{
   const p=cutoutPlayer(t,{volumeRampMs:0});

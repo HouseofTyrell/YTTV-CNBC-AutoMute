@@ -8,7 +8,29 @@
 
 A Tampermonkey/Greasemonkey userscript that automatically mutes advertisements on YouTube TV using signal-aggregation confidence scoring.
 
-## Live detection (v5.6.0)
+## Offline backtesting (v5.7.0)
+
+Install the new userscript and refresh YouTube TV. On an already paired browser with shadow mode enabled, **Settings → Tuning → Send numeric signals and timing for offline backtesting when paired** defaults on. The Tuning summary shows when recording is active. Turning this setting off and saving discards unsent traces. The v5.6.0 audio logic, comparison rows, saved threshold and pairing stay the same.
+
+Every detector check records its timing, weighted signal IDs, caption availability and gap, play-by-play and player indicators, rolling caption count, effective score and threshold, lock and votes, reason code, predictions, tuning state and audio override flags. The browser records passive and manually muted playback too. It sends no caption text, fingerprint hashes, titles, URLs, audio or video in the trace. Like existing reports, recordings identify the canonical channel and the paired server groups them by device. A random session ID and sequence join adjacent packets. A pause, seek, channel or player change, missing packet or gap over 2.5 seconds breaks continuity.
+
+Use **Flag only** when possible to label an error while leaving live playback unchanged. **Mute ad** and **Unmute show** still work. Click **Missed cutout** after the sound returns. A flag points to the exact decision before feedback, including the last muted sample for a delayed cutout. A click labels one moment. Unflagged time provides duration and interruption counts without implying success. Earlier summaries cannot reconstruct a timeline.
+
+### Running a comparison
+
+Collector upgrades require both **analysis/nightly.py** and **analysis/replay.py** in the same directory. Update the collector first. The combined overnight report includes an offline backtest. For the last two hours on the VM, run the following read-only command.
+
+```sh
+python3 -I ~/.local/lib/yttv/nightly.py backtest --hours 2
+```
+
+The default window is 24 hours. The nightly job prunes decision traces older than seven days. Summaries and flag snapshots retain their existing 31-day policy. Reports persist. Traces use the existing encrypted LAN connection and a separate queue capped at 128 packets with a 24-hour retry limit. Closing a tab, a network outage or a very busy session may leave gaps. A delayed or missing trace never counts as a matched flag.
+
+Each device and channel gets a recorded live row and 64 experimental rules. Compare ad and show matches separately. The grid tries scores 60, 65, 70 and 75, waits of zero or 0.9 seconds and holds of zero, 6, 15 or 30 seconds after qualifying evidence. The supported rule requires an additional sales cue for a score-based start. Both rules honor direct player markers, explicit break or ad phrases and paired sales/contact cues immediately. A return phrase or fresh play-by-play without sales cues can end a simulated hold. Each rule tracks its own timer.
+
+These simulations recombine observed numeric weights. They cannot recover new words, rerun arbitrary caption rules, or completely remove the effects of earlier corrections on the original signal weights. The simulated score starts at 50 and omits the correction signal and browser lock floor. It is distinct from the saved live threshold. The report gives ad and show matches equal weight when ranking, excludes missing, conflicting and forced-override labels, and leaves passive time unscored. When both periods contain at least two examples of each class, later flags are reserved for evaluation with a two-minute gap. Sparse results are exploratory. Changes are never applied automatically.
+
+## Live detection (v5.6.0 and v5.7.0)
 
 TNT uses **Break Start** on top of **Conservative** by default. Conservative adds five points to the saved threshold (65 becomes 70, capped at 100) and skips the extra 15-second wait. Leave your usual threshold in place. CNBC, other channels and unidentified watches still use **Break Hold 15s**. Manual mute and audio overrides take priority.
 
@@ -91,7 +113,7 @@ These are device groupings on a direct LAN. A new DHCP address splits history, a
 
 Version 5.4 adds a channel label to each encrypted playback batch and flag. Open **Settings → Tuning → Shadow results and overnight reports** to see the current label. **Auto** checks player network labels, logos and media metadata against a fixed list of network names. It also recognizes selected local affiliates and exact network segments in the tab title. Missing, unsupported or ambiguous labels fall back to **Unknown**. You can select a channel for the current watch if detection misses. The override clears on a new watch or reload.
 
-The collector accepts only known channel names. Page titles, raw metadata, captions and URLs stay local. Channel changes split pending playback totals and queued flags retain their original channel. Detection runs about once per second and again at feedback time. Channel information affects reporting only. The overnight summary links to per-channel reports across devices as well as per-device reports. Older uploads remain under Unknown. v5.4 uses the same detector comparison as v5.3.
+The collector accepts only known channel names. Page titles, raw metadata, captions and URLs stay local. Channel changes split pending playback totals and queued flags retain their original channel. Detection runs about once per second and again at feedback time. The identified channel also controls the TNT settings. The overnight summary links to per-channel reports across devices as well as per-device reports. Older uploads remain under Unknown.
 
 Version 5.1.2 adds script manual hold and the video element’s muted property at batch creation (1 on, 0 off, -1 for no player). These values cannot show system or tab volume. Each encrypted summary includes sampled playback milliseconds under manual hold, separate correction and flag-only counts, and the combined number of flags while held. Older uploads remain valid with status unknown. Use **Send summary now** for an immediate snapshot.
 
