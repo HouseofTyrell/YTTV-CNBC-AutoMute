@@ -42,6 +42,26 @@ class Nightly(unittest.TestCase):
                     rows=[[0,17,60,65,0,0,0,5,17,0,14,10],
                           [1100,17,60,65,0,0,0,6,17,0,14,10]])
 
+    def test_hybrid_requires_cnbc_and_separates_guarded_bit(self):
+        trace=self.trace() | dict(v=3)
+        for row in trace['rows']:
+            row[1] |= 3<<14
+            row[8] = len(nightly.replay.REASONS)
+            row[9] = 1<<14
+        for channel,v in [('TNT',3),('CNBC',2),('ABC',3)]:
+            with self.assertRaises(ValueError):
+                nightly.accept(self.replay_packet(trace | dict(v=v),channel=channel))
+        nightly.accept(self.replay_packet(trace,channel='CNBC'))
+        with sqlite3.connect(nightly.ROOT/'stats.sqlite') as db:
+            runs,stats=nightly.replay.compare(db,'unassigned','CNBC',0,self.stamp*1000+999,
+                                              include_modes=True,version=3)
+            self.assertEqual(stats['samples'],2)
+            self.assertEqual(runs[0].muted_ms,0)
+            self.assertEqual(next(r for r in runs if r.name()=='Guarded 5.8.0').muted_ms,1100)
+            text=' '.join(nightly.replay.report(db,0,self.stamp*1000+999,{}))
+            self.assertIn('CNBC · Hybrid live',text)
+            self.assertIn('Guarded 5.8.0',text)
+
     def test_guarded_traces_do_not_mix_with_earlier_production(self):
         old=self.trace()
         nightly.accept(self.replay_packet(old))
@@ -89,11 +109,22 @@ class Nightly(unittest.TestCase):
                     dict(breakStartMuted=0),dict(productionDiff=2)]:
             with self.assertRaises(ValueError):
                 submit(metrics|bad)
+        with patch.dict(f,liveMode='hybrid'):
+            nightly.validate_snapshot(f,self.stamp,'CNBC')
+            with self.assertRaises(ValueError):
+                nightly.validate_snapshot(f,self.stamp,'TNT')
+            self.assertIn('Production (Hybrid)',' '.join(nightly.flag_lines(f)))
+        h=dict(metrics,hybridLive=1)
+        del h['guardedLive']
+        with self.assertRaises(ValueError):
+            submit(h|dict(tntLive=1),'TNT')
+        submit(h,'CNBC','c')
         submit(metrics)
         submit(metrics|dict(tntLive=1),'TNT','b')
         with sqlite3.connect(nightly.ROOT/'stats.sqlite') as db:
             batches=[json.loads(r) for r, in db.execute('SELECT metrics FROM batches')]
         out='\n'.join(nightly.summarize(batches,[]))
+        self.assertIn('v5.9 · CNBC Hybrid live',out)
         self.assertIn('v5.8 · CNBC Guarded live',out)
         self.assertIn('v5.8 · TNT Guarded live',out)
 

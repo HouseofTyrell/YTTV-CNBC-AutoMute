@@ -8,9 +8,10 @@ import re
 
 SIGNALS = 'domAdShowing hardPhrase breakCue brandDetected adContext ctaDetected offerDetected urlOrPhone textFeatures caseShift imperativeVoice shortPunchyLines captionLoss captionGapReturn captionBottomed testimonialAd programAllow returnFromBreak anchorName guestIntro segmentName speakerMarker conversational correction mildGate'.split()
 REASONS = 'START_PLAYER START_REPEAT corroborated CC_EXTENSION HOLD_WAIT HOLD_CONFIRMED HOLD_TIMEOUT PLAYER_AD AD_LOCK CC_UNAVAILABLE returnFromBreak programAllow correction anchorOrSpeaker CONFIDENCE_HIGH PROGRAM_QUORUM_MET CHECKING_RETURN CHECKING_AD LOW_CONFIDENCE'.split()
+HYBRID_REASONS = ['HYBRID_RELEASE', 'HYBRID_HOLD']
 # Flags, in bit order, followed by the prediction mask in the userscript's modes order.
 # Bits 14–15 are a single selector. Version 1 uses 0 (Hold), 1 (Break
-# Start) or 2 (Conservative). Version 2 reserves 3 for Guarded live.
+# Start) or 2 (Conservative). Versions 2 and 3 use 3 for Guarded and CNBC Hybrid, respectively.
 BITS = ('fresh newLine unavailable mild captions bottom playByPlay fingerprint manual paused '
         'unmuteOverride muteOverride active requestedMute startLive conservativeLive playerMarker nativeUnmute').split()
 MODES = ('production aggressive conservative adaptive breakHold legacy516 legacy520 hold30 '
@@ -36,12 +37,16 @@ def accept(db, source, channel, stamp, packet):
     if type(packet) is not dict or set(packet) != {'v','sid','seq','start','rows'}:
         raise ValueError()
     sid,seq,start,rows = (packet[k] for k in ('sid','seq','start','rows'))
-    if (type(packet['v']) is not int or packet['v'] not in (1,2) or not valid_ref([sid,seq,0]) or
+    if (type(packet['v']) is not int or packet['v'] not in (1,2,3) or not valid_ref([sid,seq,0]) or
             type(start) is not int or type(rows) is not list or not 1<=len(rows)<=128):
         raise ValueError()
     # Offset, flags, score, live threshold, caption gap, lock, votes, rolling
     # caption count, production reason, predictions, then (signal ID, weight).
-    limits=(60000,(1<<len(BITS))-1,100,100,60000,120,6,41,len(REASONS)-1,(1<<len(MODES))-1)
+    hybrid = packet['v']==3
+    if hybrid and channel!='CNBC':
+        raise ValueError()
+    reasons = REASONS + HYBRID_REASONS if hybrid else REASONS
+    limits=(60000,(1<<len(BITS))-1,100,100,60000,120,6,41,len(reasons)-1,(1<<(len(MODES)+int(hybrid)))-1)
     prev=0
     for i,row in enumerate(rows):
         if (type(row) is not list or not 10<=len(row)<=10+2*len(SIGNALS) or len(row)%2 or
@@ -54,7 +59,7 @@ def accept(db, source, channel, stamp, packet):
         if row[1] & (1<<17):
             if not row[1] & (1<<10) or row[1] & ((1<<8)|(1<<9)|(1<<13)):
                 raise ValueError()
-        if packet['v']==2:
+        if packet['v'] in (2,3):
             if live!=3 or channel not in ('CNBC','TNT'):
                 raise ValueError()
         elif live==3 or (live and channel!='TNT') or row[9]&1 != (row[9]>>(11,13,2)[live])&1:
@@ -237,7 +242,7 @@ class Run:
 
     def name(self):
         if not self.config:
-            return MODE_NAMES[self.mode]
+            return 'Guarded 5.8.0' if self.mode==len(MODES) else MODE_NAMES[self.mode]
         threshold,dwell,hold,gate=self.config
         return f'{gate} · {threshold} · {dwell/1000:g}s · {hold/1000:g}s'
 
@@ -259,7 +264,7 @@ def compare(db,source,channel,lo,hi,*,include_modes=False,version=None):
     for raw, in db.execute('SELECT payload FROM snapshots WHERE source=? AND channel=? AND stamp BETWEEN ? AND ?',
                            (source,channel,lo//1000,hi//1000+64)):
         f=json.loads(raw)
-        if version is not None and (f.get('liveMode')=='guarded') != (version==2):
+        if version is not None and {'guarded':2,'hybrid':3}.get(f.get('liveMode'),1) != version:
             continue
         # Keep reports of real interventions even if their trace was lost.
         # They are never used in detector accuracy unless the exact frame links.
@@ -279,7 +284,7 @@ def compare(db,source,channel,lo,hi,*,include_modes=False,version=None):
             labels[tuple(f['frame'])].append((at,f['expected']=='ad',f['modes']['production']['mute']))
     runs=[Run()]+[Run(c) for c in GRID]
     if include_modes:
-        runs.extend(Run(mode=i) for i in range(1,len(MODES)))
+        runs.extend(Run(mode=i) for i in range(1,len(MODES)+int(version==3)))
     last=None
     first_at=last_at=None
     samples=span=segments=manual=active=0
@@ -489,7 +494,7 @@ def summary(runs,stats):
 
 def report(db,lo,hi,labels):
     lines=['## Offline backtest', '',
-           f'{len(MODES)} recorded modes and {len(GRID)} simulated rules per device and channel. '
+           f'{len(MODES)} recorded modes (plus Guarded for Hybrid traces) and {len(GRID)} simulated rules per device and channel. '
            'These are predictions, even during a manual mute. The live row includes effects of earlier corrections. '
            'Simulations never use labels as inputs. Recorded signal weights can retain effects of earlier browser state.',
            'Only explicit labels are scored. Flags select difficult moments and cannot measure overall accuracy. '
@@ -512,7 +517,7 @@ def report(db,lo,hi,labels):
                      (lo,hi)).fetchall()
     for source,channel,version in pairs:
         name=labels.get(source,'LAN '+source[:8])
-        suffix=' · Guarded live' if version==2 else ' · previous live mode' if channel in ('CNBC','TNT') else ''
+        suffix=' · Hybrid live' if version==3 else ' · Guarded live' if version==2 else ' · previous live mode' if channel in ('CNBC','TNT') else ''
         lines+=['',f'### {name} · {channel}{suffix}','']
         lines+=summary(*compare(db,source,channel,lo,hi,include_modes=True,version=version))
     if not pairs:

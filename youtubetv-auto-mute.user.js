@@ -2,7 +2,7 @@
 // @name         YTTV Auto-Mute (v5.1.0)
 // @namespace    http://tampermonkey.net/
 // @description  Mute YouTube TV commercial breaks using captions and player signals. Includes optional start muted and local diagnostics.
-// @version      5.8.0
+// @version      5.9.0
 // @updateURL    https://raw.githubusercontent.com/HouseofTyrell/YTTV-CNBC-AutoMute/main/youtubetv-auto-mute.user.js
 // @downloadURL  https://raw.githubusercontent.com/HouseofTyrell/YTTV-CNBC-AutoMute/main/youtubetv-auto-mute.user.js
 // @match        https://tv.youtube.com/watch/*
@@ -94,6 +94,7 @@
     tntConservative:true,
     tntBreakStart:true,
     guardedPlayback:true,
+    cnbcHybrid:true,
     shadowMode:true,
     replayLogging:true,
     learnCorrections:false,
@@ -826,7 +827,7 @@
   // Each candidate keeps separate decision history. Only production calls setMuted.
   const holdLimits = {breakHold:6000, hold15:15000, hold30:30000};
   const modes = ['production','aggressive','conservative','adaptive','breakHold','legacy516','legacy520','hold30','confirmedBreak','adaptiveSports','commentaryGuard','hold15','adEvidence','breakStart'];
-  const modeLabel = name => name === 'guarded' ? 'Guarded' : name === 'breakStart' ? 'Break Start' :
+  const modeLabel = name => name === 'hybrid' ? 'Hybrid' : name === 'guarded' ? 'Guarded' : name === 'breakStart' ? 'Break Start' :
     name === 'adEvidence' ? 'Ad Evidence' :
     name === 'conservative' ? 'Conservative' :
     name === 'commentaryGuard' ? 'Commentary Guard' :
@@ -955,8 +956,9 @@
   let channel = 'Unknown', channelOverride = '', nextChannelCheck = 0, blockedChannel = '';
   let liveMode = 'hold15';
   let lastTnt = null;
-  let guardedState;
-  const liveDetector = () => liveMode==='guarded' ? guardedState : liveMode !== 'hold15' ? candidates[1] : State;
+  let guardedState, hybrid = null;
+  const usesGuarded = () => liveMode==='guarded' || liveMode==='hybrid';
+  const liveDetector = () => usesGuarded() ? guardedState : liveMode !== 'hold15' ? candidates[1] : State;
   const liveThreshold = () => liveMode !== 'hold15' ? Math.min(100,S.confidenceThreshold+5) : S.confidenceThreshold;
   let unblockAt = 0;
   let sealed = [], pendingSkips = [];
@@ -965,7 +967,7 @@
         pending.evidenceStarts || pending.evidenceShort || pending.startPlayer || pending.startRepeat ||
         pending.startShort || pending.startLearned || pendingSkips.length || probe)) return;
     const metrics = {...pending,activeTuning:Number(Date.now()<activeUntil),tntLive:Number(channel==='TNT' && liveMode!=='hold15'),
-      ...(liveMode==='guarded' ? {guardedLive:1} : {}),
+      ...(liveMode==='hybrid' ? {hybridLive:1} : usesGuarded() ? {guardedLive:1} : {}),
       startLive:Number(liveMode==='breakStart'),
       cutoutReady:Number(cutoutAvailable(Date.now())), cutoutSkips:pendingSkips,
       manualHold:Number(State.manualMuteActive),playerMuted:State.videoRef ? Number(State.videoRef.muted) : -1};
@@ -978,12 +980,13 @@
     const priorMode = next === 'TNT' && S.tntConservative === true ?
       (S.tntBreakStart === true ? 'breakStart' : 'conservative') : 'hold15';
     const nextMode = S.guardedPlayback===true && (next==='CNBC' || priorMode==='breakStart') ?
-      'guarded' : priorMode;
+      (next==='CNBC' && S.cnbcHybrid===true ? 'hybrid' : 'guarded') : priorMode;
     if (next === channel && nextMode === liveMode) return;
     endPrediction(next === channel ? 'settingsReset' : next === 'Unknown' ? 'unknownChannel' : 'channelChanged');
     sealMetrics();
     channel = next;
     liveMode = nextMode;
+    hybrid = null;
     guardedState = newDetector();
     endReplay();
     opening = null;
@@ -1042,9 +1045,9 @@
   let pair = hasGM_get ? kvGet(pairKey,'') : '';
   function paired() { return !!pair && S.shadowMode; }
   const recordingReplay = () => paired() && S.replayLogging===true && !clearing;
-  // Both wire versions share the same signal and prediction order. Keep these numeric IDs stable across releases (analysis/replay.py).
+  // New wire versions append to the existing signal and prediction order. Keep these numeric IDs stable across releases (analysis/replay.py).
   const replaySignals = 'domAdShowing hardPhrase breakCue brandDetected adContext ctaDetected offerDetected urlOrPhone textFeatures caseShift imperativeVoice shortPunchyLines captionLoss captionGapReturn captionBottomed testimonialAd programAllow returnFromBreak anchorName guestIntro segmentName speakerMarker conversational correction mildGate'.split(' ');
-  const replayReasons = 'START_PLAYER START_REPEAT corroborated CC_EXTENSION HOLD_WAIT HOLD_CONFIRMED HOLD_TIMEOUT PLAYER_AD AD_LOCK CC_UNAVAILABLE returnFromBreak programAllow correction anchorOrSpeaker CONFIDENCE_HIGH PROGRAM_QUORUM_MET CHECKING_RETURN CHECKING_AD LOW_CONFIDENCE'.split(' ');
+  const replayReasons = 'START_PLAYER START_REPEAT corroborated CC_EXTENSION HOLD_WAIT HOLD_CONFIRMED HOLD_TIMEOUT PLAYER_AD AD_LOCK CC_UNAVAILABLE returnFromBreak programAllow correction anchorOrSpeaker CONFIDENCE_HIGH PROGRAM_QUORUM_MET CHECKING_RETURN CHECKING_AD LOW_CONFIDENCE HYBRID_RELEASE HYBRID_HOLD'.split(' ');
   function sealReplay() {
     if (!replayPacket) return;
     replayPending.push(replayPacket);
@@ -1062,7 +1065,7 @@
     replayPending=[];
     if (storage) kvSet(replayKey,[]);
   }
-  function captureReplay(sample, text, fresh, newLine, env, mild, decision) {
+  function captureReplay(sample, text, fresh, newLine, env, mild, decision, guardedMute) {
     if (!recordingReplay()) return;
     if (!sample) return endReplay();
     const {at,rows,signals}=sample, p=rows.production;
@@ -1071,11 +1074,13 @@
     const flags=[fresh,newLine,env.unavailable,mild,env.captionsExist,env.captionsBottomed,
       playByPlay.test(text),matched,State.manualMuteActive,!State.enabled,
       at<State.manualOverrideUntil,at<State.correctionMuteUntil,at<activeUntil,decision.shouldMute,
-      liveMode==='breakStart' || liveMode==='guarded',liveMode==='conservative' || liveMode==='guarded',
+      liveMode==='breakStart' || usesGuarded(),liveMode==='conservative' || usesGuarded(),
       opening?.playerMarker, State.nativeReturnAt!=null && at>=State.nativeReturnAt &&
         at-State.nativeReturnAt<=2500 && decision.reason==='MANUAL_OVERRIDE'].reduce((n,v,i)=>v?n|(1<<i):n,0);
     State.nativeReturnAt = null;
-    const predictions=modes.reduce((n,name,i)=>rows[name].mute?n|(1<<i):n,0);
+    // Replay v3 appends the independent Guarded prediction after the original 14 bits.
+    const baselineBit = liveMode==='hybrid' && guardedMute ? 1<<modes.length : 0;
+    const predictions=modes.reduce((n,name,i)=>rows[name].mute?n|(1<<i):n,baselineBit);
     // Only numbers. Never serialize signal matches, caption text, fingerprints or player metadata.
     const row=[0,flags,p.score,p.threshold,Math.min(60000,Math.max(0,env.noCcMs)),
       p.lock,p.votes,rows.adaptiveSports.score,replayReasons.indexOf(p.reason),predictions];
@@ -1090,7 +1095,7 @@
         replayPacket.trace.rows.length>=128)) sealReplay();
     if (!replayPacket) {
       replayBytes=0;
-      replayPacket={channel,trace:{v:liveMode==='guarded'?2:1,sid:replayRun.id,seq:replayRun.seq++,start:at,rows:[]}};
+      replayPacket={channel,trace:{v:liveMode==='hybrid'?3:usesGuarded()?2:1,sid:replayRun.id,seq:replayRun.seq++,start:at,rows:[]}};
     }
     const trace=replayPacket.trace;
     row[0]=at-trace.start;
@@ -1126,7 +1131,7 @@
     previous = null;
     resetHolds();
     baseline = newDetector();
-    if (!preserveLive || liveMode!=='guarded') guardedState = newDetector();
+    if (!preserveLive || !usesGuarded()) { guardedState = newDetector(); hybrid = null; }
     else clearGuardCues(guardedState);
     const active = preserveLive && liveMode!=='hold15' && candidates?.[1];
     candidates = modes.slice(1,4).map(newDetector);
@@ -1496,7 +1501,7 @@
       }
     }
     if (now>=w.until) w.match = null;
-    w.playerMarker = (!base.mute || liveMode==='guarded' || recordingReplay()) && extraPlayerAd(State.videoRef);
+    w.playerMarker = (!base.mute || usesGuarded() || recordingReplay()) && extraPlayerAd(State.videoRef);
     const marker = !base.mute && w.playerMarker;
     const extra = !base.mute && (marker || now<w.until);
     if (extra && w.extraSince===null) {
@@ -1569,6 +1574,8 @@
     nextChannelCheck = 0;
   }
   function onCutoutSeek() {
+    hybrid = null;
+    guardedState.explicitUntil = 0;
     clearGuardCues(guardedState);
     markPlayerReset('seek');
   }
@@ -1791,6 +1798,44 @@
     }
     return {choice,row};
   }
+  // Advance once per evaluation, even with reporting off. A lingering Guarded
+  // lock cannot restart a break that the independent 4.5.2 detector released.
+  function hybridStep(state, row, legacyReason) {
+    const start = row.mute && (['PLAYER_AD','START_PLAYER','START_REPEAT'].includes(row.reason) ||
+      state.previous===false || (state.previous===null && row.reason==='CONFIDENCE_HIGH'));
+    state.previous = row.mute;
+    if (start) state.muted = true;
+    else if ([0,4,5].includes(legacyReason)) state.muted = false; // confirmed, quorum or low
+    return state.muted;
+  }
+
+  function hybridDecision(guarded, video, captionWindow, now) {
+    try {
+      if (!hybrid || now<hybrid.at || now-hybrid.at>2500) {
+        const state = {at:now,previous:null,muted:false};
+        state.sample = make452({now:()=>state.at});
+        hybrid = state;
+      }
+      hybrid.at = now;
+      const legacyReason = hybrid.sample(video,captionWindow)[2];
+      const mute = hybridStep(hybrid,guarded.row,legacyReason);
+      // An explicit ad correction or a restored mute keeps its original Guarded
+      // protection. A normal Guarded return or the original deadline clears it.
+      if (guardedState.explicitUntil) {
+        if (guarded.row.mute && now<guardedState.explicitUntil) return guarded;
+        guardedState.explicitUntil = 0;
+      }
+      if (mute===guarded.row.mute) return guarded;
+      const reason = mute ? 'HYBRID_HOLD' : 'HYBRID_RELEASE';
+      return {row:{...guarded.row,mute,reason,lock:0,votes:0},
+        choice:{shouldMute:mute,reason,phase:mute?'commercial':'program'}};
+    } catch (error) {
+      hybrid = null;
+      log('Hybrid unavailable, using Guarded',error);
+      return guarded;
+    }
+  }
+
   function shadowSample(text, signals, confidence, fresh, newLine, unavailable, automatic, playerAd, mild, oldFrame={signals,confidence}, hold15, now=Date.now(), env, seed, conservative, start, guardedRow, sportsRow) {
     if (!S.shadowMode) return;
     if (fresh) {
@@ -2332,7 +2377,7 @@
       _passiveFlushTimer = null;
       if (!clearing && _passiveDirty) {
         kvSet(PASSIVE_LOG_KEY, State.passiveLog);
-        kvSet(PASSIVE_META_KEY, { sessionStart: State.passiveSessionStart, version: '5.8.0' });
+        kvSet(PASSIVE_META_KEY, { sessionStart: State.passiveSessionStart, version: '5.9.0' });
         _passiveDirty = false;
       }
     }, 10000);
@@ -2353,7 +2398,7 @@
       .filter(r => r.event === 'boundary')
       .map(r => ({ type: r.type, t: r.t, trigger: r.trigger }));
     const report = {
-      version: '5.8.0',
+      version: '5.9.0',
       format: 'passive_log',
       sessionStart: new Date(State.passiveSessionStart).toISOString(),
       savedAt: new Date().toISOString(),
@@ -2371,7 +2416,7 @@
     const pad = n => String(n).padStart(2, '0');
     const d = new Date(State.passiveSessionStart);
     const n = new Date();
-    const name = `yttp_passive_${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}-${pad(n.getHours())}${pad(n.getMinutes())}_v5.8.0.json`;
+    const name = `yttp_passive_${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}-${pad(n.getHours())}${pad(n.getMinutes())}_v5.9.0.json`;
     downloadText(name, JSON.stringify(report, null, 2));
     log('Passive log auto-saved:', name, `(${State.passiveLog.length} entries)`);
   }
@@ -2643,6 +2688,8 @@
       }
     }
     if (video === State.videoRef) return;
+    hybrid = null;
+    guardedState.explicitUntil = 0;
     clearGuardCues(guardedState);
     markPlayerReset('player');
     State.videoRef?.removeEventListener('seeking',onCutoutSeek);
@@ -2669,6 +2716,7 @@
               candidates[1].baseMuted = true;
               liveDetector().adLockUntil = State.adLockUntil;
               liveDetector().baseMuted = true;
+              if (liveMode==='hybrid') guardedState.explicitUntil = State.adLockUntil;
             }
           }
           State.autoMuted = State.baseMuted = true;
@@ -2773,7 +2821,7 @@
     return {signals, confidence, allMild};
   }
 
-  function evaluate(video, ccText, captionsExist, captionsBottomed, fresh, newLine) {
+  function evaluate(video, ccText, captionsExist, captionsBottomed, fresh, newLine, captionWindow) {
     const t = Date.now();
     const gap = State.lastCcSeenMs ? t - State.lastCcSeenMs : 0;
     const unavailable = (!captionsExist && (!State.lastCcSeenMs || gap >= 15000)) ||
@@ -2831,11 +2879,11 @@
     // Resolve the player label now so the click does not discover it too late.
     refreshChannel(channel === 'Unknown' && base.shouldMute && !State.autoMuted);
     const hold15 = breakHold('hold15',record,signals,newLine,t);
-    // Select live audio before optional shadow sampling. The TNT decision must
+    // Select live audio before optional shadow sampling. The live decision must
     // work offline, with shadows disabled and if a diagnostic ever fails.
     const conservative = liveMode !== 'hold15' ?
       candidateDecision(1,confidence,signals,fresh,newLine,unavailable,allMild,t) : null;
-    const guarded = liveMode==='guarded';
+    const guarded = usesGuarded();
     const primary = channel==='TNT' && conservative ? conservative.row : hold15;
     let start = primary;
     if (liveMode==='breakStart' || guarded || S.shadowMode) {
@@ -2852,6 +2900,8 @@
         signals,fresh,newLine,unavailable,playByPlay.test(ccText),sportsRow?.score || 0,
         opening?.playerMarker, start.reason==='START_REPEAT' ? opening.until-t : 0,t,channel==='TNT');
     }
+    const guardedMute = guardedResult?.row.mute;
+    if (liveMode==='hybrid') guardedResult = hybridDecision(guardedResult,video,captionWindow,t);
     const production = guarded ? guardedResult.row : liveMode==='breakStart' ? start : primary;
     State.currentConfidence = production.score;
     State.autoMuted = production.mute;
@@ -2872,7 +2922,7 @@
       t < State.manualOverrideUntil ? 'MANUAL_OVERRIDE' :
       t < State.correctionMuteUntil ? 'FLAG_MUTE' : null;
     const decision = reason ? {shouldMute: State.manualMuteActive || reason === 'FLAG_MUTE', reason, virtualReason: automatic.reason} : automatic;
-    try { captureReplay(sample,ccText,fresh,newLine,env,allMild,decision); }
+    try { captureReplay(sample,ccText,fresh,newLine,env,allMild,decision,guardedMute); }
     catch (error) { endReplay(); log('Replay frame skipped',error); }
 
     // Store last signals for feedback system
@@ -2977,7 +3027,7 @@
       if (_capsSubstantial) State._pendingCapsRatio = TextAnalyzer.analyze(ccText).capsRatio;
     }
 
-    evaluate(video,ccText,captionsExist,captionsBottomed,fresh,newLine);
+    evaluate(video,ccText,captionsExist,captionsBottomed,fresh,newLine,captionWindow);
 
     // Push capsRatio after evaluate so caseShift compares current vs prior history
     if (State._pendingCapsRatio !== undefined) {
@@ -3263,6 +3313,8 @@
     if(video){
       resetHolds();
       clearGuardCues(guardedState);
+      hybrid = null;
+      guardedState.explicitUntil = 0;
       State.autoMuted = !wasMuted;
       if(wasMuted){
         State.correctionMuteUntil=0;
@@ -3284,6 +3336,7 @@
           detector.programVotes = detector.programQuorumCount = detector.returnVote = 0;
         }
         baseline.baseMuted = true;
+        if (liveMode==='hybrid') guardedState.explicitUntil = guardedState.adLockUntil;
         baseline.adLockUntil = now + S.minAdLockMs;
         baseline.programVotes = baseline.programQuorumCount = 0;
 
@@ -3446,7 +3499,7 @@
     const flags = State.tuningFlags;
     const mutedCount = snaps.filter(s => s.autoMuted).length;
     const report = {
-      version: '5.8.0',
+      version: '5.9.0',
       reportType: 'tuning_session',
       sessionId: 'tuning-' + new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19),
       startTime: new Date(State.tuningStartMs).toISOString(),
@@ -3490,6 +3543,7 @@
     { id:'hideCaptions', tab:'general', type:'checkbox', label:'Hide captions while detecting ads' },
     { id:'useTrueMute', tab:'general', type:'checkbox', label:'Mute ads completely (off uses 1% volume)' },
     { id:'tntConservative', tab:'general', type:'checkbox', label:'Use Conservative on TNT (+5 threshold, no 15s hold)' },
+    { id:'cnbcHybrid', tab:'general', type:'checkbox', label:'CNBC Hybrid · faster returns with Guarded (off uses Guarded alone)' },
     { id:'guardedPlayback', tab:'general', type:'checkbox', label:'Guard against short mutes on CNBC and TNT' },
     { id:'tntBreakStart', tab:'general', type:'checkbox', label:'Add Break Start to Conservative on TNT' },
     { id:'shadowMode', tab:'actions', type:'checkbox', label:'Compare shadow decisions and learn fingerprints locally' },
@@ -3678,7 +3732,7 @@
 
     panel.innerHTML = _html(`
       <div style="display:flex;align-items:center;gap:8px;padding:10px 12px;border-bottom:1px solid #333;">
-        <div style="font-weight:600;font-size:14px;">YTTV Auto-Mute v5.8.0 — Settings</div>
+        <div style="font-weight:600;font-size:14px;">YTTV Auto-Mute v5.9.0 — Settings</div>
         <div style="margin-left:auto;display:flex;gap:8px;">
           <button id="yttp-save" style="${btnS}">Save & Apply</button>
           <button id="yttp-close" style="${btnS};background:#444">Close</button>
@@ -3748,7 +3802,7 @@
       r.readAsText(f);
     };
     panel.querySelector('#refreshDetection').onclick = () => {
-      const USER_PREFS = ['startMuted','tntConservative','tntBreakStart','guardedPlayback','shadowMode','replayLogging','learnCorrections','keepCaptions','useTrueMute','debug','showTuningUI','hideCaptions','showHUD','hudAutoOnMute','showConfidenceMeter','showHudSlider','confidenceMeterStyle','confidenceThreshold','hudAutoDelayMs','hudFadeMs','hudSlidePx','captionLogLimit','volumeRampMs','passiveLogging'];
+      const USER_PREFS = ['startMuted','tntConservative','tntBreakStart','guardedPlayback','cnbcHybrid','shadowMode','replayLogging','learnCorrections','keepCaptions','useTrueMute','debug','showTuningUI','hideCaptions','showHUD','hudAutoOnMute','showConfidenceMeter','showHudSlider','confidenceMeterStyle','confidenceThreshold','hudAutoDelayMs','hudFadeMs','hudSlidePx','captionLogLimit','volumeRampMs','passiveLogging'];
       const preserved = {};
       USER_PREFS.forEach(k => { if (k in S) preserved[k] = S[k]; });
       S = { ...DEFAULTS, ...preserved };
@@ -3843,7 +3897,7 @@
       State.passiveSessionStart = Date.now();
       State.passiveLog = [];
     }
-    passiveEvent('session_start', { version: '5.8.0', url: location.href });
+    passiveEvent('session_start', { version: '5.9.0', url: location.href });
     schedulePassiveFlush();
   }
   startPassiveSaveTimer();
@@ -3852,7 +3906,7 @@
   window.addEventListener('beforeunload', () => {
     if (clearing) return;
     try {
-      if (State.enabled && liveDetector().baseMuted && Date.now() >= State.manualOverrideUntil)
+      if (State.enabled && (liveMode==='hybrid' ? State.autoMuted : liveDetector().baseMuted) && Date.now() >= State.manualOverrideUntil)
         sessionStorage.setItem(MUTE_PERSIST_KEY, JSON.stringify({url:location.href, t:Date.now()}));
       else sessionStorage.removeItem(MUTE_PERSIST_KEY);
     } catch {}
@@ -3860,9 +3914,929 @@
     if (S.passiveLogging) {
       passiveEvent('session_end');
       kvSet(PASSIVE_LOG_KEY, State.passiveLog);
-      kvSet(PASSIVE_META_KEY, { sessionStart: State.passiveSessionStart, version: '5.8.0' });
+      kvSet(PASSIVE_META_KEY, { sessionStart: State.passiveSessionStart, version: '5.9.0' });
       passiveAutoSave();
     }
   });
-  log('Booted v5.8.0',{signals:SignalCollector.signals.length,phraseCategories:Object.keys(PhraseIndex.lists).length,confidenceThreshold:S.confidenceThreshold,hideCaptions:S.hideCaptions,confidenceMeter:S.showConfidenceMeter,hudSlider:S.showHudSlider});
+  log('Booted v5.9.0',{signals:SignalCollector.signals.length,phraseCategories:Object.keys(PhraseIndex.lists).length,confidenceThreshold:S.confidenceThreshold,hideCaptions:S.hideCaptions,confidenceMeter:S.showConfidenceMeter,hudSlider:S.showHudSlider});
+
+  // Pinned detector from 1b86f5297fc36b14e88926275d96fc09a1b9b369. No audio, timers, storage or network.
+// YTTV Auto-Mute 4.5.2, passive decision path only.
+function make452(Date){
+  const DEFAULTS={
+    useTrueMute:true,
+    intervalMs:150,
+    debug:true,
+
+    // Review / tuning
+    showTuningUI:true,
+
+    // Caption visibility
+    hideCaptions:true,
+
+    // HUD
+    showHUD:true,
+    hudAutoOnMute:true,
+    hudAutoDelayMs:1000,
+    hudFadeMs:250,
+    hudSlidePx:8,
+
+    // Confidence Meter
+    showConfidenceMeter:true,
+    confidenceMeterStyle:'bar',  // 'bar', 'numeric', 'both'
+    confidenceThreshold:65,      // Mute when confidence >= this value (0-100)
+    showHudSlider:false,          // Show threshold slider on HUD (can disable to reduce HUD size)
+
+    // Timing / CC loss
+    muteOnNoCCDelayMs:2500,  // ms before muting on caption loss
+    noCcHitsToMute:2,        // needs consecutive hits
+    unmuteDebounceMs:350,    // reduced from 500 for faster unmute
+
+    // Ad lock
+    minAdLockMs:45000,       // 45s covers typical CNBC ad breaks
+
+    // Program gating
+    programVotesNeeded:2,
+    programQuorumLines:3,    // reduced from 4 for faster unmute
+    fastRecheckRAF:true,
+
+    // Manual override window after FP flag (prevents immediate re-mute unless hard ad)
+    manualOverrideMs:8000,
+
+    captionWindowSize:5,     // Number of recent caption lines to keep
+    volumeRampMs:3000,       // Volume ramp duration on unmute (0 = instant)
+    tuningDurationMs:300000, // Tuning session length (5 min default)
+
+    captionLogLimit:8000,
+
+    // Passive logging
+    passiveLogging:true,
+    passiveLogIntervalMs:5000,
+    passiveSaveIntervalMs:900000, // 15 min
+    passiveLogCapacity:2500,
+
+    // --- Phrase sets ---
+    // Medicare / benefits: heavily weighted in hard/ad-context
+    hardPhrases: [
+      // classic Rx disclaimers
+      "ask your doctor","talk to your doctor","call your doctor","side effects include",
+      "do not take if you are allergic","risk of serious","use as directed","available by prescription",
+      "eligible patients",
+      // additional pharma disclaimers
+      "tell your doctor about all the medicines you take","important safety information",
+      "results may vary","individual results","injection site reactions","risk of thyroid tumors",
+      // paid programming
+      "paid programming","paid advertisement","the following is a paid","the preceding was a paid",
+
+      // finance/offer
+      "terms apply","limited time offer","0% apr","zero percent apr","get started today","apply today",
+      "see store for details","not available in all states",
+      "get your money right","policy for only","guaranteed buyback option","own your place in the future",
+
+      // MEDICARE/BENEFITS — strong ad signals kept here
+      "licensed agent","call the number","tty users","tty number","tty relay",
+      "$0 premium","$0 copay","speak to a licensed agent","talk to a licensed agent",
+      "before investing, carefully read","investment objectives, risks, charges","read the prospectus"
+    ].join('\n'),
+
+    brandTerms: [
+      // Telecom
+      "capital one","t-mobile","tmobile","verizon","at&t","comcast","comcast business","xfinity",
+      // Insurance
+      "liberty mutual","progressive","geico","state farm","allstate","nationwide","usaa","farmers","travelers",
+      // Pharma
+      "ozempic","mounjaro","trulicity","jardiance","humira","rinvoq","skyrizi",
+      "dupixent","keytruda","eliquis","xarelto","otezla","cosentyx","entresto","farxiga","rybelsus","wegovy",
+      // Medicare / health plan brands (moved from hardPhrases for context-aware scoring)
+      "medicare","medicare advantage","part c","dual-eligible","special needs plan",
+      "enrollment ends","annual election period","aep","open enrollment","enroll by",
+      "humana","unitedhealthcare","anthem","aetna","cigna","centene","molina",
+      "over-the-counter","otc","benefits card","allowance","prepaid card","supplemental benefits",
+      "in-network","out-of-network","formulary","prescription drug coverage",
+      // Financial (only brands that are primarily advertisers, not editorial subjects)
+      "sofi","ally bank","chime",
+      // Tech (only consumer product brands, not CNBC editorial staples)
+      "iphone","samsung","google pixel",
+      // Gold / precious metals
+      "rosland capital","goldco","augusta precious metals","birch gold","noble gold",
+      // Auto
+      "toyota","ford","chevrolet","chevy","honda","hyundai","kia","nissan","bmw","mercedes","lexus",
+      // Legal
+      "if you or a loved one","class action","lawsuit","mesothelioma",
+      // Other
+      "aarp","whopper","subway","expedia","trivago","indeed","ziprecruiter",
+      "invesco","coventry direct",
+      "cdw","vrbo",
+      "dexcom","fidelity trader",
+      "shopify","e*trade","etrade",
+      "godaddy","ameriprise","noom",
+      "crowdstrike","servicenow","quo phone"
+    ].join('\n'),
+
+    adContext: [
+      "sponsored by","brought to you by","presented by","paid for by","underwritten by",
+      "offer ends","apply now","apply today","sign up","join now",
+      "get started","start today","enroll","enrollment","speak to an agent","licensed agent",
+      "call now","call today","call the number","free shipping","save today",
+      "see details","member fdic","not fdic insured",
+      "get a quote","free quote","quote today","quote now",
+      "promo code","use code","discount code","limited supply","while supplies last",
+      "satisfaction guaranteed","money-back guarantee","no obligation","risk-free",
+      "available at","sold at","find it at","order yours","order now","shop now",
+      "for more information","available now","now available","act now","don't wait",
+      "official sponsor","proud sponsor","proud partner","as seen on",
+      "prospectus","gps voice","rerouting",
+      "life insurance","qualify"
+    ].join('\n'),
+
+    ctaTerms: ["apply","sign up","join now","call us","visit","learn more","enroll","enrollment","get started","download","claim","see details","speak to an agent","licensed agent"],
+    offerTerms: ["policy for only","only $","per month","per mo","per year","limited time","guarantee","guaranteed","get a quote","$0 premium","$0 copay","allowance","benefits card","prepaid card","over-the-counter"],
+
+    // Strong program cues — instant allow override (clear lock + unmute)
+    allowPhrases: [
+      "joining me now","joins us now","from washington","live in","live at",
+      "earnings season","earnings beat","earnings miss","earnings surprise","reported earnings","earnings call",
+      "guidance","conference call","analyst","beat estimates","raised guidance",
+      "tariff","tariffs","supreme court","breaking news",
+      "economic data","cpi data","cpi report","cpi number","consumer price","ppi data","ppi report","ppi number","producer price","jobs report","nonfarm payrolls",
+      "market breadth","s&p","the nasdaq","nasdaq composite","nasdaq is","nasdaq was","the dow","dow jones","dow industrials","back to you","we're back","we are back","back with",
+      "chief investment officer","portfolio manager","senior analyst","ceo","cfo","chair",
+      "welcome to closing bell","overtime is back","welcome back",
+      // CNBC show names
+      "squawk box","squawk on the street","power lunch","fast money","mad money",
+      "halftime report","money movers","last call","worldwide exchange","the exchange",
+      "cnbc special report",
+      // Welcome variants
+      "welcome to squawk","welcome to power lunch","welcome to fast money",
+      "welcome to the halftime report","welcome to mad money",
+      // Conversational anchoring
+      "let's get to","let's bring in","let's go to","i want to bring in",
+      "thanks for being with us","thank you for joining us","good to have you",
+      "appreciate your time","let's get a check on",
+      // Market / macro terms
+      "the ten-year","treasury yield","federal reserve","rate cut","rate hike","basis points",
+      // Teaser / transition
+      "take a look at this","straight ahead","still to come","coming up","up next on"
+    ],
+
+    // Explicit break cues — enter ad-lock quickly
+    breakPhrases: [
+      "back after this","we'll be right back","we will be right back",
+      "stay with us","more after the break","right after this break",
+      "the exchange is back after this",
+      "don't go anywhere","stick around for","we'll stick around","after the break","when we come back",
+      "we'll have more after this","quick break","take a quick break","much more ahead",
+      "we'll be back in two minutes","we'll be back in just a moment"
+    ],
+
+    // CNBC anchor names — program signal
+    anchorNames: [
+      "sara eisen","scott wapner","jim cramer","carl quintanilla","david faber",
+      "melissa lee","kelly evans","joe kernen","becky quick","andrew ross sorkin",
+      "brian sullivan","tyler mathisen","rick santelli","steve liesman","mike santoli",
+      "diana olick","robert frank","meg tirrell","dominic chu","leslie picker",
+      "kate rooney","courtney reagan","deirdre bosa","julia boorstin","frank holland",
+      "contessa brewer","seema mody","kristina partsinevelos","bertha coombs",
+      "guy adami","karen finerman","tim seymour","dan nathan"
+    ],
+
+    // Named CNBC segments — program signal
+    segmentNames: [
+      "final trades","lightning round","stop trading","call of the day","stock draft",
+      "investment committee","options action","cramer's game plan","cramer's lightning round",
+      "off the charts","the bottom line","market zone","halftime overtime","unusual activity"
+    ],
+
+    // Return-from-break phrases — strong program signal
+    returnFromBreakPhrases: [
+      "and we are back","all right we are back","okay we are back",
+      "welcome back everybody","welcome back to squawk","welcome back to closing bell",
+      "welcome back to the halftime report","welcome back to power lunch",
+      "welcome back to fast money","before the break we were","as we were discussing"
+    ],
+  };
+const S={...DEFAULTS,debug:false}; const log=()=>{};
+  const WEIGHT = Object.freeze({
+    BASE: 50,
+    HARD_PHRASE: 40,
+    BREAK_CUE: 38,
+    BRAND_DETECTED: 12,
+    AD_CONTEXT: 10,
+    CTA_DETECTED: 8,
+    OFFER_DETECTED: 8,
+    URL_PRESENT: 10,
+    PHONE_PRESENT: 10,
+    IMPERATIVE_VOICE: 8,
+    SHORT_PUNCHY: 6,
+    CAPS_HEAVY: 6,
+    PUNCT_HEAVY: 4,
+    PRICE_MENTION: 5,
+    CAPTION_LOSS_MAX: 25,
+    CAPTION_BOTTOMED: 10,
+    PROGRAM_ALLOW: -45,
+    RETURN_FROM_BREAK: -42,
+    ANCHOR_NAME: -28,
+    GUEST_INTRO: -22,
+    SEGMENT_NAME: -18,
+    CASE_SHIFT_AD: 28,
+    CASE_SHIFT_PROGRAM: -28,
+    SPEAKER_MARKER: -15,
+    DOM_AD_SHOWING: 45,
+    TESTIMONIAL_AD: 12,
+    CONVERSATIONAL: -12,
+    THIRD_PERSON: -8,
+    LOCK_FLOOR: 65,
+    QUORUM_REDUCTION_PER: 4,
+  });
+  const State = {
+    enabled: true,
+    videoRef: null,
+    lastMuteState: null,
+    lastCaptionLine: '',
+    lastCcSeenMs: 0,
+    lastProgramGoodMs: 0,
+    lastStrongProgramMs: 0,
+    rafScheduled: false,
+    adLockUntil: 0,
+    programVotes: 0,
+    manualOverrideUntil: 0,
+    noCcConsec: 0,
+    bottomConsec: 0,
+    programQuorumCount: 0,
+    lastCaptionLossEndMs: 0,
+    lastCaptionVisibility: null,
+    currentConfidence: 0,
+    manualMuteActive: false,
+    lastTickMs: 0,
+    bootGraceUntil: 0,
+    captionReturnBoostUntil: 0,
+    lastCaptionGapMs: 0,
+    captionWindow: [],
+    lastSignals: [],
+    recentCapsRatios: [],  // last N capsRatios for case shift detection
+    _lastCapsText: '',
+    tuningActive: false,
+    tuningStartMs: 0,
+    tuningEndMs: 0,
+    tuningSnapshots: [],
+    tuningFlags: [],
+    tuningLogStartIdx: 0,
+    // Passive logging
+    passiveLog: [],
+    passiveSessionStart: 0,
+    passiveLastSnapshotMs: 0,
+    passiveSaveTimer: null,
+    passiveBoundaryState: 'program', // 'program' or 'ad'
+    passiveBoundaryLastChangeMs: 0,
+
+    reset(full = false) {
+      if (full) {
+        this.lastMuteState = null;
+        this.lastCaptionLine = '';
+        this.videoRef = null;
+      }
+      this.lastCcSeenMs = Date.now();
+      this.lastProgramGoodMs = 0;
+      this.lastStrongProgramMs = 0;
+      this.adLockUntil = 0;
+      this.programVotes = 0;
+      this.manualOverrideUntil = 0;
+      this.noCcConsec = 0;
+      this.bottomConsec = 0;
+      this.programQuorumCount = 0;
+      this.lastCaptionLossEndMs = 0;
+      this.lastCaptionVisibility = null;
+      this.currentConfidence = 0;
+      this.captionWindow = [];
+      this.recentCapsRatios = [];
+      this._lastCapsText = '';
+    }
+  };
+
+  const URL_RE=/\b[a-z0-9][a-z0-9-]{3,}(?:\.[a-z0-9-]+)*\.(?:com|org|net|edu|gov|io|co|us|biz|info|tv|me|app|dev)\b/i;
+  const PHONE_RE=/\b(?:\d{3}[-\s.]?\d{3}[-\s.]?\d{4})\b/;
+
+  /* ---------- PHRASE INDEX ---------- */
+  const PhraseIndex = {
+    _compiled: {},
+    lists: {},
+
+    rebuild(settings) {
+      const norm = (val) => {
+        const raw = Array.isArray(val) ? val.join('\n') : (val || '');
+        return raw.split('\n').map(s => s.trim().toLowerCase()).filter(Boolean);
+      };
+      const compile = (phrases, wordBound) => {
+        if (!phrases.length) return null;
+        const escaped = phrases.map(p => {
+          const esc = p.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          // Only apply \b for short terms (<6 chars) — longer terms are specific enough
+          // and CNBC captions concatenate words (e.g., "TOSHOPIFY") which breaks \b
+          return (wordBound && p.length < 6) ? '\\b' + esc + '\\b' : esc;
+        });
+        return new RegExp('(' + escaped.join('|') + ')', 'i');
+      };
+
+      this.lists = {
+        hard: norm(settings.hardPhrases),
+        brand: norm(settings.brandTerms),
+        adContext: norm(settings.adContext),
+        cta: norm(settings.ctaTerms),
+        offer: norm(settings.offerTerms),
+        allow: norm(settings.allowPhrases),
+        break_: norm(settings.breakPhrases),
+        anchor: norm(settings.anchorNames || []),
+        segment: norm(settings.segmentNames || []),
+        returnBreak: norm(settings.returnFromBreakPhrases || []),
+      };
+
+      for (const [key, list] of Object.entries(this.lists)) {
+        this._compiled[key] = compile(list, key === 'brand' || key === 'cta');
+      }
+    },
+
+    match(category, text) {
+      const re = this._compiled[category];
+      if (!re) return null;
+      const m = text.match(re);
+      return m ? m[1] : null;
+    },
+
+  };
+  PhraseIndex.rebuild(S);
+
+  /* ---------- TEXT ANALYZER CONSTANTS ---------- */
+  const _PRONOUNS = new Set(['you', 'your', "you're", 'yourself']);
+  const _IMPERATIVES = new Set(['get', 'call', 'ask', 'switch', 'start', 'save', 'protect', 'discover', 'order', 'apply', 'enroll', 'join', 'claim']);
+  const _THIRD_PERSON = new Set(['they', 'their', 'them', 'analysts', 'investors']);
+  const _ANALYTICAL = new Set(['reported', 'expects', 'estimates', 'revenue', 'growth', 'decline', 'forecast', 'quarter', 'consensus', 'guidance',
+    'earnings', 'economy', 'inflation', 'equities', 'market', 'stocks', 'rates', 'yields', 'fiscal', 'tariffs', 'monetary', 'cyclical', 'sector']);
+
+  /* ---------- TEXT ANALYZER ---------- */
+  const TextAnalyzer = {
+    analyze(text) {
+      if (!text) return { capsRatio: 0, punctDensity: 0, shortText: false, priceCount: 0, wordCount: 0 };
+      let upper = 0, letter = 0, punct = 0, wordCount = 0, inWord = false;
+      for (let i = 0; i < text.length; i++) {
+        const c = text.charCodeAt(i);
+        if (c >= 65 && c <= 90) { upper++; letter++; }
+        else if (c >= 97 && c <= 122) { letter++; }
+        else if (c === 33 || c === 63) { punct++; }
+        const isAlpha = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57);
+        if (isAlpha && !inWord) { wordCount++; inWord = true; }
+        else if (!isAlpha) { inWord = false; }
+      }
+      const priceCount = (text.match(/\$\d+|\d+\s?(?:dollars?|cents?)/gi) || []).length;
+      return {
+        capsRatio: letter > 0 ? upper / letter : 0,
+        punctDensity: text.length > 0 ? punct / text.length : 0,
+        shortText: text.length > 0 && text.length < 50,
+        priceCount,
+        wordCount,
+      };
+    },
+
+    imperativeScore(text) {
+      const words = text.toLowerCase().split(/\s+/);
+      if (words.length < 3) return 0;
+      let pronouns = 0, verbs = 0;
+      for (const w of words) {
+        if (_IMPERATIVES.has(w)) verbs++;
+        else if (_PRONOUNS.has(w)) pronouns++;
+      }
+      // Require at least one imperative verb — pronouns alone
+      // ("you know", "what do you mean") are normal in interviews
+      if (verbs === 0) return 0;
+      return (pronouns + verbs) / words.length;
+    },
+
+    conversationalScore(text) {
+      const words = text.toLowerCase().split(/\s+/);
+      if (words.length < 5) return 0;
+      let count = 0;
+      for (const w of words) {
+        if (_THIRD_PERSON.has(w) || _ANALYTICAL.has(w)) count++;
+      }
+      return count / words.length;
+    }
+  };
+
+  /* ---------- SIGNAL COLLECTOR ---------- */
+  const SignalCollector = {
+    signals: [],
+    register(name, fn) { this.signals.push({ name, fn }); },
+    collectAll(ccText, env) {
+      const results = [];
+      for (const s of this.signals) {
+        const r = s.fn(ccText, env);
+        if (r) results.push({ source: s.name, ...r });
+      }
+      return results;
+    }
+  };
+
+  // --- Ad-leaning signals ---
+  SignalCollector.register('domAdShowing', (text, env) => {
+    if (!env.domAdShowing) return null;
+    return { weight: WEIGHT.DOM_AD_SHOWING, label: 'DOM ad-showing', match: 'player class' };
+  });
+
+  SignalCollector.register('hardPhrase', (text) => {
+    const match = PhraseIndex.match('hard', text);
+    return match ? { weight: WEIGHT.HARD_PHRASE, label: 'Hard ad phrase', match } : null;
+  });
+
+  SignalCollector.register('breakCue', (text) => {
+    const match = PhraseIndex.match('break_', text);
+    return match ? { weight: WEIGHT.BREAK_CUE, label: 'Break cue', match } : null;
+  });
+
+  SignalCollector.register('brandDetected', (text, env) => {
+    const match = PhraseIndex.match('brand', text);
+    if (!match) return null;
+    if (env.guestIntroDetected) return null;
+    const w = (State.adLockUntil > Date.now()) ? WEIGHT.BRAND_DETECTED : Math.round(WEIGHT.BRAND_DETECTED * 0.3);
+    return { weight: w, label: 'Brand detected', match };
+  });
+
+  SignalCollector.register('adContext', (text) => {
+    const match = PhraseIndex.match('adContext', text);
+    return match ? { weight: WEIGHT.AD_CONTEXT, label: 'Ad context', match } : null;
+  });
+
+  SignalCollector.register('ctaDetected', (text) => {
+    const match = PhraseIndex.match('cta', text);
+    return match ? { weight: WEIGHT.CTA_DETECTED, label: 'CTA', match } : null;
+  });
+
+  SignalCollector.register('offerDetected', (text) => {
+    const match = PhraseIndex.match('offer', text);
+    return match ? { weight: WEIGHT.OFFER_DETECTED, label: 'Offer', match } : null;
+  });
+
+  SignalCollector.register('urlOrPhone', (text) => {
+    const hasUrl = URL_RE.test(text);
+    const hasPhone = PHONE_RE.test(text);
+    if (!hasUrl && !hasPhone) return null;
+    const w = (hasUrl ? WEIGHT.URL_PRESENT : 0) + (hasPhone ? WEIGHT.PHONE_PRESENT : 0);
+    return { weight: w, label: hasUrl && hasPhone ? 'URL+Phone' : hasUrl ? 'URL' : 'Phone', match: null };
+  });
+
+  SignalCollector.register('textFeatures', (text, env) => {
+    const f = env.textFeatures;
+    let w = 0, parts = [];
+    const _hist = State.recentCapsRatios;
+    const _avgCaps = _hist.length >= 3 ? _hist.reduce((s,v) => s+v, 0) / _hist.length : 0;
+    if (f.capsRatio > 0.95 && !(_hist.length >= 3 && _avgCaps > 0.85)) { w += WEIGHT.CAPS_HEAVY; parts.push('caps'); }
+    if (f.punctDensity > 0.05) { w += WEIGHT.PUNCT_HEAVY; parts.push('punct'); }
+    // Suppress price signal on financial news — dollar amounts are normal on CNBC
+    const recentProgram = State.lastStrongProgramMs && (Date.now() - State.lastStrongProgramMs < 90000);
+    if (f.priceCount > 0) {
+      if (!recentProgram) { w += f.priceCount * WEIGHT.PRICE_MENTION; parts.push('price'); }
+    }
+    // Cap total textFeatures weight during confirmed program content
+    if ((recentProgram || State.programQuorumCount > 0) && w > 12) { w = 12; parts.push('dampened'); }
+    return w > 0 ? { weight: w, label: 'Text features: ' + parts.join('+'), match: parts.join('+') } : null;
+  });
+
+  SignalCollector.register('caseShift', (text, env) => {
+    if (!text || text.length < 10) return null;
+    const currentCaps = env.textFeatures.capsRatio;
+    const history = State.recentCapsRatios;
+    // Need at least 3 prior samples to establish a baseline
+    if (history.length < 3) return null;
+    const avgCaps = history.reduce((s, v) => s + v, 0) / history.length;
+    // Mixed case line after ALL CAPS program → strong ad signal
+    if (currentCaps < 0.5 && avgCaps > 0.85) {
+      return { weight: WEIGHT.CASE_SHIFT_AD, label: 'Case shift → ad', match: `caps=${currentCaps.toFixed(2)},avg=${avgCaps.toFixed(2)}` };
+    }
+    // ALL CAPS line after mixed case ads → strong program signal
+    if (currentCaps > 0.85 && avgCaps < 0.5) {
+      return { weight: WEIGHT.CASE_SHIFT_PROGRAM, label: 'Case shift → program', match: `caps=${currentCaps.toFixed(2)},avg=${avgCaps.toFixed(2)}` };
+    }
+    return null;
+  });
+
+  SignalCollector.register('imperativeVoice', (text, env) => {
+    const score = env.imperativeScore;
+    if (score <= 0.08) return null;
+    const w = Math.min(WEIGHT.IMPERATIVE_VOICE, Math.round(score * 100));
+    return { weight: w, label: 'Imperative voice', match: `ratio=${score.toFixed(2)}` };
+  });
+
+  SignalCollector.register('shortPunchyLines', () => {
+    const win = State.captionWindow;
+    if (win.length < 3) return null;
+    const avgLen = win.reduce((s, l) => s + l.length, 0) / win.length;
+    if (avgLen >= 50) return null;
+    return { weight: WEIGHT.SHORT_PUNCHY, label: 'Short punchy lines', match: `avgLen=${Math.round(avgLen)}` };
+  });
+
+  SignalCollector.register('captionLoss', (text, env) => {
+    if (env.captionsExist) { State.noCcConsec = 0; return null; }
+    if (Date.now() < State.bootGraceUntil) return null; // Suppress during boot/tab-wake grace period
+    State.noCcConsec++;
+    if (env.noCcMs < S.muteOnNoCCDelayMs || State.noCcConsec < S.noCcHitsToMute) return null;
+    const w = Math.min(WEIGHT.CAPTION_LOSS_MAX, Math.round(env.noCcMs / 400));
+    return { weight: w, label: 'Caption loss', match: `noCcMs=${env.noCcMs}` };
+  });
+
+  // Caption gap return — boosts confidence when captions reappear after a 1s+ gap.
+  // Fills the dead zone before captionLoss fires (2.5s gate), cutting mute latency by ~1-1.5s.
+  SignalCollector.register('captionGapReturn', (text, env) => {
+    if (!text) return null;
+    const now = Date.now();
+    if (now > State.captionReturnBoostUntil) return null;
+    if (now < State.bootGraceUntil) return null;
+    return { weight: 8, label: 'Caption gap return', match: `gap=${State.lastCaptionGapMs}ms` };
+  });
+
+  SignalCollector.register('captionBottomed', (text, env) => {
+    if (!env.captionsBottomed) { State.bottomConsec = 0; return null; }
+    State.bottomConsec++;
+    return State.bottomConsec >= 2 ? { weight: WEIGHT.CAPTION_BOTTOMED, label: 'Bottom captions', match: null } : null;
+  });
+
+  SignalCollector.register('testimonialAd', (text, env) => {
+    if (!env.captionsBottomed) return null;
+    if (env.textFeatures.capsRatio >= 0.85) return null;
+    if (!State.lastCaptionLossEndMs || Date.now() - State.lastCaptionLossEndMs > 60000) return null;
+    const windowText = State.captionWindow.join(' ');
+    if (windowText.includes('>>')) return null;
+    if (PhraseIndex.match('anchor', windowText)) return null;
+    return { weight: WEIGHT.TESTIMONIAL_AD, label: 'Testimonial ad pattern', match: null };
+  });
+
+  // --- Program-leaning signals ---
+  SignalCollector.register('programAllow', (text) => {
+    const match = PhraseIndex.match('allow', text);
+    return match ? { weight: WEIGHT.PROGRAM_ALLOW, label: 'Program allow', match } : null;
+  });
+
+  SignalCollector.register('returnFromBreak', (text) => {
+    const match = PhraseIndex.match('returnBreak', text);
+    return match ? { weight: WEIGHT.RETURN_FROM_BREAK, label: 'Return from break', match } : null;
+  });
+
+  SignalCollector.register('anchorName', (text) => {
+    const match = PhraseIndex.match('anchor', text);
+    return match ? { weight: WEIGHT.ANCHOR_NAME, label: 'Anchor name', match } : null;
+  });
+
+  SignalCollector.register('guestIntro', (text, env) => {
+    if (!env.guestIntroDetected) return null;
+    return { weight: WEIGHT.GUEST_INTRO, label: 'Guest intro', match: env.guestIntroMatch };
+  });
+
+  SignalCollector.register('segmentName', (text) => {
+    const match = PhraseIndex.match('segment', text);
+    return match ? { weight: WEIGHT.SEGMENT_NAME, label: 'Segment name', match } : null;
+  });
+
+  SignalCollector.register('speakerMarker', (text) => {
+    if (!text) return null;
+    // CNBC live captions use >> for speaker changes; ads never have this
+    if (text.includes('>>')) {
+      return { weight: WEIGHT.SPEAKER_MARKER, label: 'Speaker marker >>', match: null };
+    }
+    return null;
+  });
+
+  SignalCollector.register('conversational', (text, env) => {
+    const score = env.conversationalScore;
+    const longLine = text.length > 80;
+    if (score <= 0.05 && !longLine) return null;
+    let w = 0;
+    if (score > 0.05) w += Math.min(Math.abs(WEIGHT.CONVERSATIONAL), Math.round(score * 120));
+    if (longLine) w += Math.abs(WEIGHT.THIRD_PERSON);
+    return { weight: -w, label: 'Conversational', match: `score=${score.toFixed(2)},len=${text.length}` };
+  });
+
+  /* ---------- CONFIDENCE SCORER ---------- */
+  function calculateConfidence(signalResults) {
+    let score = WEIGHT.BASE;
+    for (const signal of signalResults) {
+      score += signal.weight;
+    }
+    if (State.adLockUntil > Date.now()) {
+      const lockRemaining = State.adLockUntil - Date.now();
+      const dynamicFloor = WEIGHT.BASE + (WEIGHT.LOCK_FLOOR - WEIGHT.BASE) * Math.min(1, lockRemaining / S.minAdLockMs);
+      if (score < dynamicFloor) score = dynamicFloor;
+    }
+    score -= State.programQuorumCount * WEIGHT.QUORUM_REDUCTION_PER;
+    return Math.max(0, Math.min(100, Math.round(score)));
+  }
+
+  /* ---------- DECISION ENGINE ---------- */
+  function decide(confidence, signalResults) {
+    const t = Date.now();
+
+    if (!State.enabled) return { shouldMute: false, reason: 'DISABLED' };
+    if (t < State.manualOverrideUntil) return { shouldMute: false, reason: 'MANUAL_OVERRIDE' };
+
+    const meetsThreshold = confidence >= S.confidenceThreshold;
+    const hasReturnFromBreak = signalResults.some(s => s.source === 'returnFromBreak');
+    const hasProgramAllow = signalResults.some(s => s.source === 'programAllow');
+
+    if (hasReturnFromBreak) {
+      State.adLockUntil = 0;
+      State.programVotes = S.programVotesNeeded;
+      State.programQuorumCount = S.programQuorumLines;
+      if (State.manualMuteActive) return { shouldMute: true, reason: 'MANUAL_MUTE', virtualReason: 'PROGRAM_CONFIRMED' };
+      return { shouldMute: false, reason: 'PROGRAM_CONFIRMED' };
+    }
+    // Expanded programAllow suppression — prevents false unmute on ads with market terms
+    let programAllowSuppressed = false;
+    if (hasProgramAllow) {
+      const hasBrand = signalResults.some(s => s.source === 'brandDetected');
+      const hasBottomOrTestimonial = signalResults.some(s => s.source === 'captionBottomed' || s.source === 'testimonialAd');
+      const hasCorroboration = signalResults.some(s => s.source === 'speakerMarker' || s.source === 'anchorName');
+      const postCaptionLoss = State.lastCaptionLossEndMs > 0 && (t - State.lastCaptionLossEndMs < 30000);
+      const suppress = hasBrand || hasBottomOrTestimonial || (postCaptionLoss && !hasCorroboration);
+
+      if (!suppress) {
+        State.adLockUntil = 0;
+        State.programVotes = S.programVotesNeeded;
+        State.programQuorumCount = S.programQuorumLines;
+        if (State.manualMuteActive) return { shouldMute: true, reason: 'MANUAL_MUTE', virtualReason: 'PROGRAM_CONFIRMED' };
+        return { shouldMute: false, reason: 'PROGRAM_CONFIRMED' };
+      }
+      programAllowSuppressed = true;
+      const reason = hasBrand ? 'brand' : hasBottomOrTestimonial ? 'bottom/testimonial' : 'post-captionLoss';
+      signalResults.push({ source: 'programAllowSuppressed', weight: 0, label: 'programAllow suppressed: ' + reason, match: null });
+    }
+
+    if (meetsThreshold && confidence >= 82) {
+      State.adLockUntil = Math.max(State.adLockUntil, t + S.minAdLockMs);
+      State.programVotes = 0;
+      State.programQuorumCount = 0;
+      State.lastProgramGoodMs = 0;
+    }
+
+    // Sustained captionLoss sets adLock — captionLoss IS an ad break indicator
+    const hasSustainedCaptionLoss = signalResults.some(s => s.source === 'captionLoss' && s.weight >= 15);
+    if (hasSustainedCaptionLoss) {
+      State.adLockUntil = Math.max(State.adLockUntil, t + S.minAdLockMs);
+    }
+
+    // Soft adLock renewal: if lock is active and any ad signal fires, extend by 15s.
+    // Bridges gaps where ad signals are intermittent (e.g. testimonial ads with sparse cues).
+    if (t < State.adLockUntil) {
+      const hasAdSignal = signalResults.some(s =>
+        (s.source === 'adContext' || s.source === 'ctaDetected' || s.source === 'brandDetected' || s.source === 'urlOrPhone') && s.weight > 0
+      );
+      if (hasAdSignal) {
+        State.adLockUntil = Math.max(State.adLockUntil, t + 15000);
+      }
+    }
+
+    let lockActive = t < State.adLockUntil;
+
+    // Strong program signal breaks adLock — speakerMarker/anchorName/caseShift(program)
+    // are reliable program-only indicators; if confidence is below threshold, release the lock
+    if (lockActive && !meetsThreshold) {
+      const programBreak = signalResults.some(s =>
+        s.source === 'speakerMarker' ||
+        s.source === 'anchorName' ||
+        (s.source === 'caseShift' && s.weight < 0)
+      );
+      if (programBreak) {
+        State.adLockUntil = 0;
+        State.programVotes = S.programVotesNeeded;
+        State.programQuorumCount = S.programQuorumLines;
+        lockActive = false;
+        if (State.manualMuteActive) return { shouldMute: true, reason: 'MANUAL_MUTE', virtualReason: 'PROGRAM_CONFIRMED' };
+        return { shouldMute: false, reason: 'PROGRAM_CONFIRMED' };
+      }
+    }
+
+    // Strong program signal: anchor, allow, segment, guest intro (not conversational at -8)
+    // Exclude suppressed programAllow from counting as strong program signal
+    const strongProgramSignal = signalResults.some(s => s.weight <= -12 && !(programAllowSuppressed && s.source === 'programAllow'));
+    if (strongProgramSignal) State.lastStrongProgramMs = t;
+
+    // Quorum decay on staleness — if no strong program signal in 20s, erode quorum
+    if (State.lastStrongProgramMs && (t - State.lastStrongProgramMs > 20000)) {
+      State.programQuorumCount = Math.max(0, State.programQuorumCount - 1);
+      State.programVotes = Math.max(0, State.programVotes - 1);
+    }
+
+    // Quorum decay on ad-like signals — erode quorum when ad signals appear
+    // (catches back-to-back ad breaks where quorum carries over from prior program)
+    // Threshold 15 so mild signals (imperativeVoice+shortPunchy=14) don't erode quorum
+    const adSignalWeight = signalResults.filter(s => s.weight > 0).reduce((sum, s) => sum + s.weight, 0);
+    if (adSignalWeight >= 15) {
+      State.programQuorumCount = Math.max(0, State.programQuorumCount - 1);
+      State.programVotes = Math.max(0, State.programVotes - 1);
+    }
+
+    // Caption loss resets stale quorum
+    const hasCaptionLoss = signalResults.some(s => s.source === 'captionLoss');
+    if (hasCaptionLoss) {
+      State.programQuorumCount = 0;
+      State.programVotes = 0;
+      State.lastProgramGoodMs = 0;
+    }
+
+    if (strongProgramSignal && !lockActive) {
+      State.programVotes = Math.min(S.programVotesNeeded, State.programVotes + 1);
+      State.programQuorumCount = Math.min(S.programQuorumLines, State.programQuorumCount + 1);
+      if (!State.lastProgramGoodMs) State.lastProgramGoodMs = t;
+    } else if (meetsThreshold) {
+      State.programQuorumCount = 0;
+      State.programVotes = 0;
+      State.lastProgramGoodMs = 0;
+    }
+
+    // Manual mute: state machine has fully updated above, now override the output.
+    // Log the "virtual" reason so passive logs capture what would have happened.
+    if (State.manualMuteActive) {
+      let virtualReason = 'LOW_CONFIDENCE';
+      if (lockActive && meetsThreshold) virtualReason = 'AD_LOCK';
+      else if (lockActive) virtualReason = 'AD_LOCK_FADING';
+      else if (meetsThreshold) virtualReason = 'CONFIDENCE_HIGH';
+      else {
+        const votesOK = State.programVotes >= S.programVotesNeeded;
+        const quorumOK = State.programQuorumCount >= S.programQuorumLines;
+        const timeOK = State.lastProgramGoodMs && (t - State.lastProgramGoodMs >= S.unmuteDebounceMs);
+        const quorumFresh = State.lastStrongProgramMs && (t - State.lastStrongProgramMs < 15000);
+        if (votesOK && quorumOK && timeOK && quorumFresh) virtualReason = 'PROGRAM_QUORUM_MET';
+        else if (confidence >= S.confidenceThreshold - 10) virtualReason = 'BUILDING_QUORUM';
+      }
+      return { shouldMute: true, reason: 'MANUAL_MUTE', virtualReason };
+    }
+
+    if (lockActive && meetsThreshold) return { shouldMute: true, reason: 'AD_LOCK' };
+    if (lockActive) return { shouldMute: State.lastMuteState === true, reason: 'AD_LOCK_FADING' };
+
+    if (meetsThreshold) return { shouldMute: true, reason: 'CONFIDENCE_HIGH' };
+
+    const votesOK = State.programVotes >= S.programVotesNeeded;
+    const quorumOK = State.programQuorumCount >= S.programQuorumLines;
+    const timeOK = State.lastProgramGoodMs && (t - State.lastProgramGoodMs >= S.unmuteDebounceMs);
+    const quorumFresh = State.lastStrongProgramMs && (t - State.lastStrongProgramMs < 15000);
+    if (votesOK && quorumOK && timeOK && quorumFresh) return { shouldMute: false, reason: 'PROGRAM_QUORUM_MET' };
+
+    if (confidence < S.confidenceThreshold - 10) return { shouldMute: false, reason: 'LOW_CONFIDENCE' };
+    return { shouldMute: State.lastMuteState === true, reason: 'BUILDING_QUORUM' };
+  }
+const reasons452='PROGRAM_CONFIRMED AD_LOCK AD_LOCK_FADING CONFIDENCE_HIGH PROGRAM_QUORUM_MET LOW_CONFIDENCE BUILDING_QUORUM'.split(' ');
+  function evaluate(video, ccText, captionsExist, captionsBottomed) {
+    const t = Date.now();
+
+    // Caption gap transition — detect when captions return after a meaningful gap (>=1s).
+    // Sets a 2s boost window so the first ad captions get +8 confidence,
+    // filling the dead zone before captionLoss fires at 2.5s.
+    const captionGapMs = (captionsExist && State.lastCcSeenMs > 0) ? (t - State.lastCcSeenMs) : 0;
+    if (captionGapMs >= 1000) {
+      State.captionReturnBoostUntil = t + 2000;
+      State.lastCaptionGapMs = captionGapMs;
+    }
+
+    if (captionsExist) State.lastCcSeenMs = t;
+    const noCcMs = t - State.lastCcSeenMs;
+
+    // Note: capsRatio history no longer cleared on caption loss —
+    // CAPS_HEAVY suppression uses avg check, and clearing prevented
+    // CASE_SHIFT_PROGRAM from ever firing after ad breaks.
+
+    // Pre-compute features for signals
+    const textFeatures = TextAnalyzer.analyze(ccText);
+    const imperativeScore = ccText ? TextAnalyzer.imperativeScore(ccText) : 0;
+    const conversationalScore = ccText ? TextAnalyzer.conversationalScore(ccText) : 0;
+
+    // Guest intro detection (pre-pass so brandDetected can suppress)
+    let guestIntroDetected = false, guestIntroMatch = null;
+    if (ccText && PhraseIndex.match('brand', ccText)) {
+      const introRe = /(?:joining us|joins us|let's bring in|with us from|our guest from|from)\s+/i;
+      const titleRe = /(?:ceo|cfo|coo|president|chairman|chief|analyst|strategist|manager|economist|director)\b/i;
+      if (introRe.test(ccText) || titleRe.test(ccText)) {
+        guestIntroDetected = true;
+        guestIntroMatch = ccText;
+      }
+    }
+
+    // DOM probe: check if player has ad-showing class (works on youtube.com, may work on tv.youtube.com)
+    const domAdShowing = !!document.querySelector('.html5-video-player.ad-showing');
+
+    // Track when captions return after a captionLoss period (for testimonialAd signal)
+    // Must happen BEFORE collectAll() because captionLoss handler resets noCcConsec
+    if (captionsExist && State.noCcConsec >= S.noCcHitsToMute) State.lastCaptionLossEndMs = Date.now();
+
+    const env = { captionsExist, captionsBottomed, noCcMs, textFeatures, imperativeScore, conversationalScore, guestIntroDetected, guestIntroMatch, domAdShowing };
+
+    // Collect signals from latest line
+    const signalsLatest = SignalCollector.collectAll(ccText || '', env);
+    const confLatest = calculateConfidence(signalsLatest);
+
+    // Also run detection on the full caption window for broader context
+    let signals = signalsLatest, confidence = confLatest;
+    if (State.captionWindow.length >= 2 && noCcMs < S.muteOnNoCCDelayMs) {
+      const windowText = State.captionWindow.join(' ');
+      const winFeatures = TextAnalyzer.analyze(windowText);
+      const envWindow = { ...env, textFeatures: winFeatures, imperativeScore: TextAnalyzer.imperativeScore(windowText), conversationalScore: TextAnalyzer.conversationalScore(windowText) };
+      const signalsWindow = SignalCollector.collectAll(windowText, envWindow);
+      const confWindow = calculateConfidence(signalsWindow);
+      // Use whichever has higher absolute deviation from neutral (50)
+      if (Math.abs(confWindow - 50) > Math.abs(confLatest - 50)) {
+        signals = signalsWindow;
+        confidence = confWindow;
+      }
+    }
+
+    // Unified caseShift(program) dampening — tiers based on captionLoss, corroboration, ad signals
+    const csIdx = signals.findIndex(s => s.source === 'caseShift' && s.weight < 0);
+    if (csIdx !== -1) {
+      const hasAdSignal = signals.some(s => s.source === 'adContext' || s.source === 'ctaDetected');
+      const hasCorroboration = signals.some(s => s.source === 'speakerMarker' || s.source === 'anchorName');
+      const postCaptionLoss = State.lastCaptionLossEndMs > 0 && (t - State.lastCaptionLossEndMs < 15000);
+
+      let newWeight = signals[csIdx].weight; // starts at -28
+      let reason = '';
+
+      if (postCaptionLoss && !hasCorroboration) {
+        newWeight = 0;
+        reason = 'suppressed (post-captionLoss)';
+      } else if (!postCaptionLoss && !hasCorroboration && hasAdSignal) {
+        newWeight = Math.round(WEIGHT.CASE_SHIFT_PROGRAM / 4); // -7
+        reason = 'dampened (no corroboration + ad signal)';
+      } else if (!postCaptionLoss && hasAdSignal) {
+        newWeight = Math.round(WEIGHT.CASE_SHIFT_PROGRAM / 2); // -14
+        reason = 'dampened (ad signal)';
+      } else if (!postCaptionLoss && !hasCorroboration) {
+        newWeight = Math.round(WEIGHT.CASE_SHIFT_PROGRAM / 2); // -14
+        reason = 'dampened (no corroboration)';
+      }
+      // else: full weight (postCaptionLoss + corroboration, or !postCaptionLoss + corroboration + !adSignal)
+
+      if (newWeight !== signals[csIdx].weight) {
+        signals[csIdx] = { ...signals[csIdx], weight: newWeight, label: signals[csIdx].label + ' (' + reason + ')' };
+        confidence = calculateConfidence(signals);
+      }
+    }
+
+    // Mild signal gate: prevent mild-only signals from crossing threshold
+    const MILD_SOURCES = new Set(['captionBottomed', 'shortPunchyLines']);
+    const positiveSignals = signals.filter(s => s.weight > 0);
+    const allMild = positiveSignals.length > 0 && positiveSignals.every(s =>
+      MILD_SOURCES.has(s.source) || (s.source === 'textFeatures' && s.weight <= 10)
+    );
+    if (allMild && confidence >= S.confidenceThreshold && !(t < State.adLockUntil)) {
+      confidence = S.confidenceThreshold - 1;
+      signals.push({ source: 'mildGate', weight: 0, label: 'Mild gate active', match: null });
+    }
+
+    // Clear stale window on break cue to prevent lingering program phrases
+    if (signals.some(s => s.source === 'breakCue')) {
+      State.captionWindow = [];
+    }
+
+    State.currentConfidence = confidence;
+
+    // Decide mute state
+    const decision = decide(confidence, signals);
+State.lastMuteState=decision.shouldMute;
+const reason=reasons452.indexOf(decision.reason);
+if(reason<0)throw new Error('unexpected baseline reason');
+return [Number(decision.shouldMute),confidence,reason];}
+State.reset(true);return function sample(video,captionWindow){
+    // Detect fresh boot or tab wake-up — suppress captionLoss to prevent chatter
+    const _now = Date.now();
+    if (State.lastTickMs === 0 || (_now - State.lastTickMs) > 30000) {
+      State.bootGraceUntil = _now + 15000;
+      if (State.lastTickMs > 0) log('Tab wake detected — captionLoss suppressed for 15s');
+    }
+    State.lastTickMs = _now;
+
+    let ccText='',captionsExist=false,captionsBottomed=false;
+    if(captionWindow){
+      ccText=(captionWindow.textContent||'').trim();
+      captionsExist=ccText.length>0;
+      const b=captionWindow.style && captionWindow.style.bottom;
+      captionsBottomed=!!(b && b!=='auto' && b!=='');
+    }
+
+    if(ccText && ccText!==State.lastCaptionLine){
+      State.lastCaptionLine=ccText;
+      // Sliding caption window
+      State.captionWindow.push(ccText);
+      if(State.captionWindow.length > S.captionWindowSize) State.captionWindow.shift();
+      // Compute capsRatio for case shift detection — push AFTER evaluate()
+      // so the current line doesn't contaminate its own history check.
+      // Only push on substantial text changes — CNBC builds captions char by char,
+      // which floods the buffer and makes case transitions invisible.
+      const _prevCapsText = State._lastCapsText || '';
+      const _capsSubstantial = !_prevCapsText || ccText.length < _prevCapsText.length * 0.7
+        || !ccText.startsWith(_prevCapsText.slice(0, Math.min(20, _prevCapsText.length)));
+      if (_capsSubstantial) State._pendingCapsRatio = TextAnalyzer.analyze(ccText).capsRatio;
+    }
+const result=evaluate(video,ccText,captionsExist,captionsBottomed);
+    // Push capsRatio after evaluate so caseShift compares current vs prior history
+    if (State._pendingCapsRatio !== undefined) {
+      State.recentCapsRatios.push(State._pendingCapsRatio);
+      if (State.recentCapsRatios.length > 12) State.recentCapsRatios.shift();
+      State._lastCapsText = State.lastCaptionLine;
+      delete State._pendingCapsRatio;
+    }
+return result;};}
 })();

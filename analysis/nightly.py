@@ -146,6 +146,8 @@ REASONS = {
     'PROGRAM_QUORUM_MET': 'Enough program votes',
     'CHECKING_RETURN': 'Holding mute pending return',
     'CHECKING_AD': 'Waiting for stronger ad evidence',
+    'HYBRID_RELEASE': '4.5.2 released the Guarded mute',
+    'HYBRID_HOLD': 'Waiting for a 4.5.2 release',
     'LOW_CONFIDENCE': 'Score below ad range',
 }
 SIGNALS = set("""domAdShowing hardPhrase breakCue brandDetected adContext ctaDetected offerDetected
@@ -167,7 +169,10 @@ def validate_snapshot(s, stamp, channel='Unknown'):
             raise ValueError()
     if isinstance(s, dict) and 'liveMode' in s:
         fields.add('liveMode')
-        if s['liveMode']=='guarded':
+        if s['liveMode']=='hybrid':
+            if channel!='CNBC':
+                raise ValueError()
+        elif s['liveMode']=='guarded':
             if channel not in ('CNBC','TNT'):
                 raise ValueError()
         elif s['liveMode'] not in ('conservative','hold15','breakStart') or (s['liveMode']!='hold15' and channel!='TNT'):
@@ -200,7 +205,7 @@ def validate_snapshot(s, stamp, channel='Unknown'):
         return
     if 'liveMode' in s:
         live = s['liveMode']
-        if live=='guarded':
+        if live in ('guarded','hybrid'):
             if set(s['modes'])!=set(MODES56) or (cutout and ms['adEvidence']!=ms['production']):
                 raise ValueError()
         elif (set(s['modes']) not in (set(MODES55),set(MODES551),set(MODES56)) or live not in s['modes'] or
@@ -210,7 +215,7 @@ def validate_snapshot(s, stamp, channel='Unknown'):
     elif set(s['modes']) not in (set(MODES), set(ALL_MODES), set(MODES52), set(MODES53), set(MODES541), set(MODES542), set(MODES543)):
         raise ValueError()
     live_row = s['modes']['production']
-    if s.get('liveMode')=='guarded':
+    if s.get('liveMode') in ('guarded','hybrid'):
         base = s['modes']['conservative' if channel=='TNT' else 'hold15']
         conservative = s['modes']['conservative']
         if (not isinstance(conservative,dict) or not isinstance(live_row,dict) or
@@ -231,6 +236,10 @@ def validate_snapshot(s, stamp, channel='Unknown'):
         if cutout and ((name == 'production' and not m['mute']) or
                        (m['mute'] and ms[name] < s['age']) or
                        (not m['mute'] and ms[name] > s['durationMs'] - s['age'])):
+            raise ValueError()
+        if m['reason'] in replay.HYBRID_REASONS and (
+                s.get('liveMode')!='hybrid' or name not in ('production','adEvidence','confirmedBreak') or
+                m!=live_row or m['mute']!=(m['reason']=='HYBRID_HOLD') or m['lock'] or m['votes']):
             raise ValueError()
         if (m['reason'] in SPORTS_REASONS) != (name == 'adaptiveSports'):
             raise ValueError()
@@ -253,7 +262,7 @@ def validate_snapshot(s, stamp, channel='Unknown'):
                 raise ValueError()
         elif m['reason'] in START_REASONS:
             # Ad Evidence and Confirmed Break can inherit a live start unchanged.
-            if (s.get('liveMode') not in ('breakStart','guarded') or
+            if (s.get('liveMode') not in ('breakStart','guarded','hybrid') or
                     name not in ('production','adEvidence','confirmedBreak') or m != live_row or
                     not m['mute'] or m['votes'] or
                     (m['lock']!=0 if m['reason']=='START_PLAYER' else not 1<=m['lock']<=12)):
@@ -295,7 +304,9 @@ def flag_lines(s):
     for mode in s['modes']:
         m = s['modes'][mode]
         duration = f" {s['mutedMs'][mode]/1000:.3f} |" if cutout else ''
-        if mode == 'production' and s.get('liveMode') == 'guarded':
+        if mode == 'production' and s.get('liveMode') == 'hybrid':
+            mode = 'Production (Hybrid)'
+        elif mode == 'production' and s.get('liveMode') == 'guarded':
             mode = 'Production (Guarded)'
         elif mode == 'production' and s.get('liveMode') == 'breakStart':
             mode = 'Production (TNT Break Start)'
@@ -413,7 +424,8 @@ def accept(data, address=None):
             set(FIELDS + STATUS_FIELDS + ACTIVITY_FIELDS + HOLD_FIELDS + FIELDS55),
             set(FIELDS + STATUS_FIELDS + ACTIVITY_FIELDS + HOLD_FIELDS + FIELDS551),
             set(FIELDS + STATUS_FIELDS + ACTIVITY_FIELDS + HOLD_FIELDS + FIELDS56),
-            set(FIELDS + STATUS_FIELDS + ACTIVITY_FIELDS + HOLD_FIELDS + FIELDS56 + ['guardedLive'])):
+            set(FIELDS + STATUS_FIELDS + ACTIVITY_FIELDS + HOLD_FIELDS + FIELDS56 + ['guardedLive']),
+            set(FIELDS + STATUS_FIELDS + ACTIVITY_FIELDS + HOLD_FIELDS + FIELDS56 + ['hybridLive'])):
         raise ValueError()
     skips = counts.pop('cutoutSkips', [])
     if 'cutoutResumes' in counts:
@@ -451,6 +463,7 @@ def accept(data, address=None):
             modes = MODES542
         else:
             modes = MODES541 if 'confirmedBreakMuted' in counts else MODES53
+        independent = 'guardedLive' in counts or 'hybridLive' in counts
         if 'tntLive' in counts:
             if counts['tntLive'] not in (0,1) or (counts['tntLive'] and channel != 'TNT'):
                 raise ValueError()
@@ -460,8 +473,10 @@ def accept(data, address=None):
                     raise ValueError()
                 if counts['startLive']:
                     live = 'breakStart'
-            if 'guardedLive' in counts:
-                if (counts['guardedLive']!=1 or channel not in ('TNT','CNBC') or counts['startLive'] or
+            if 'hybridLive' in counts and channel!='CNBC':
+                raise ValueError()
+            if independent:
+                if (counts.get('guardedLive',counts.get('hybridLive'))!=1 or channel not in ('TNT','CNBC') or counts['startLive'] or
                         counts['tntLive']!=int(channel=='TNT')):
                     raise ValueError()
                 live = 'production'
@@ -478,7 +493,7 @@ def accept(data, address=None):
                 raise ValueError()
             if 'adEvidence' in modes and counts['adEvidence'+muted] != prod + counts['adEvidence'+diff]:
                 raise ValueError()
-            if counts.get('guardedLive'):
+            if independent:
                 baseline = 'conservative' if counts['tntLive'] else 'hold15'
                 if counts['breakStart'+muted] < counts[baseline+muted]:
                     raise ValueError()
@@ -490,12 +505,12 @@ def accept(data, address=None):
                     raise ValueError()
             if counts['legacy520'+muted] > counts['breakHold'+muted]:
                 raise ValueError()
-            if counts.get('tntLive') or counts.get('guardedLive'):
+            if counts.get('tntLive') or independent:
                 if not counts['breakHold'+muted] <= counts['hold15'+muted] <= counts['hold30'+muted]:
                     raise ValueError()
                 span = counts['activeMs' if prefix else 'watched']
                 comparisons = ['legacy520','breakHold','hold15','hold30']
-                if counts.get('guardedLive'):
+                if independent:
                     comparisons.extend(['conservative','breakStart'])
                 for name in comparisons:
                     other = counts[name+muted]
@@ -639,8 +654,8 @@ def report(now=None):
 
 def summarize(batches, snapshots, skips=()):
     totals = dict.fromkeys(FIELDS + STATUS_FIELDS + ACTIVITY_FIELDS + HOLD_FIELDS + FIELDS52 +
-                           FIELDS546 + EVIDENCE_FIELDS + START_FIELDS + ['cutoutResumes','cutoutSkipped','cutoutPlayerReturns','tntLive','guardedLive'], 0)
-    guarded_tnt, guarded_cnbc = [dict.fromkeys(totals,0) for _ in range(2)]
+                           FIELDS546 + EVIDENCE_FIELDS + START_FIELDS + ['cutoutResumes','cutoutSkipped','cutoutPlayerReturns','tntLive','guardedLive','hybridLive'], 0)
+    guarded_tnt, guarded_cnbc, hybrid_cnbc = [dict.fromkeys(totals,0) for _ in range(3)]
     start_live, start_off, start_standard = [dict.fromkeys(totals,0) for _ in range(3)]
     tnt_evidence = dict.fromkeys(totals, 0)
     standard_evidence = dict.fromkeys(totals, 0)
@@ -666,7 +681,9 @@ def summarize(batches, snapshots, skips=()):
             latest = counts
         for field, value in counts.items():
             totals[field] += value
-            if counts.get('guardedLive'):
+            if counts.get('hybridLive'):
+                hybrid_cnbc[field] += value
+            elif counts.get('guardedLive'):
                 group = guarded_tnt if counts['tntLive'] else guarded_cnbc
                 group[field] += value
             elif 'startLive' in counts:
@@ -756,6 +773,7 @@ def summarize(batches, snapshots, skips=()):
                                       ('v5.6.0 · Break Hold 15s live',start_standard,MODES56),
                                       ('v5.6.0 · TNT Conservative live',start_off,MODES56),
                                       ('v5.6.0 · TNT Break Start live',start_live,MODES56),
+                                      ('v5.9 · CNBC Hybrid live',hybrid_cnbc,MODES56),
                                       ('v5.8 · CNBC Guarded live',guarded_cnbc,MODES56),
                                       ('v5.8 · TNT Guarded live',guarded_tnt,MODES56)]:
         if not (data['watched'] or data['flags']):
@@ -766,7 +784,9 @@ def summarize(batches, snapshots, skips=()):
                     '|---|---:|---:|---:|---:|---:|'])
         for m in mode_names:
             label = 'Production (15s)' if m == 'production' and 'legacy520' in mode_names else LABELS.get(m,m)
-            if m == 'production' and data.get('guardedLive'):
+            if m == 'production' and data.get('hybridLive'):
+                label = 'Production (Hybrid)'
+            elif m == 'production' and data.get('guardedLive'):
                 label = 'Production (Guarded)'
             elif m == 'production' and data is start_live:
                 label = 'Production (TNT Break Start)'

@@ -22,7 +22,7 @@ function player(t, options={}, initial={}, restore=false, storage={}, held=false
   w.alert=()=>{};
   if (held) w.sessionStorage.setItem("yttv_manual_hold","1");
   if (restore) w.sessionStorage.setItem("yttp_mute_persist_v5",JSON.stringify({url:w.location.href,t:time}));
-  w.eval(script.replace(/\}\)\(\);\s*$/, 'window.api={State,NS,guardedDecision,newDetector,tick,noteAudioIntent,updateReview,shadowSample,shadowFlag,syncShadow,pairServer,totals,library,get predictions(){return previous}};})();'));
+  w.eval(script.replace(/\}\)\(\);\s*$/, 'window.api={State,NS,hybridStep,guardedDecision,newDetector,tick,noteAudioIntent,updateReview,shadowSample,shadowFlag,syncShadow,pairServer,totals,library,get predictions(){return previous}};})();'));
   const {State:s,NS:ui,tick}=w.api;
   function step(line,dt=150) {
     if(line!==undefined) cc.textContent=line;
@@ -1424,7 +1424,7 @@ test('a missing TNT label survives the same break only, with no inference across
     p.advance('',event==='expire'?480001:1200);
     const f=p.w.api.shadowFlag('',false,true);
     assert.equal(f.channel,event==='switch'?'CNBC':'Unknown',event);
-    assert.equal(f.liveMode,event==='switch'?'guarded':'hold15');
+    assert.equal(f.liveMode,event==='switch'?'hybrid':'hold15');
   }
 });
 
@@ -1592,7 +1592,7 @@ test('only identified TNT and CNBC skip the hold, including without reporting, w
     if(shadowMode){
       const f=p.w.api.shadowFlag('',p.s.autoMuted,true);
       assert.equal(f.modes.production.threshold,guarded?65:60);
-      assert.equal(f.liveMode,guarded?'guarded':'hold15');
+      assert.equal(f.liveMode,channel==='CNBC'?'hybrid':guarded?'guarded':'hold15');
     } else assert.equal(p.w.api.totals.watched,0);
     p.ui.muteBtn.click();
     p.step('and we are back');
@@ -2063,7 +2063,7 @@ test('Guarded counts distinct plays or consecutive conversational lines after th
 
 test('Guarded separates mute decisions from the previous mode and saves rollback without unpairing',async t=>{
   for(const channel of ['TNT','CNBC']){
-    const p=cutoutPlayer(t,{volumeRampMs:0});
+    const p=cutoutPlayer(t,{volumeRampMs:0,cnbcHybrid:false});
     p.container.dataset.networkName=channel;
     p.cc.style.bottom='10px';
     p.advance('ordinary talk');
@@ -2124,5 +2124,86 @@ test('native restoration of an owned mute emits one numeric review flag only on 
     assert.equal(rows.length,trusted?1:0);
     if(trusted)assert.ok(rows[0][1]&(1<<10));
     assert.equal(p.w.api.totals.flags,0);
+  }
+});
+
+
+test('CNBC Hybrid releases a Guarded lock even offline, but manual mute and player ads still win',t=>{
+  for(const shadowMode of [true,false]){
+    const p=player(t,{shadowMode,volumeRampMs:0});
+    const c=p.video.parentElement;
+    c.dataset.networkName='CNBC';
+    p.step('ordinary program words',1100);
+    c.classList.add('ad-showing');
+    p.step('ad copy',1000);
+    assert.equal(p.video.muted,true);
+    c.classList.remove('ad-showing');
+    p.step('federal reserve 0',1000);
+    assert.equal(p.video.muted,false);
+    if(shadowMode) assert.equal(p.w.api.shadowFlag('',false,true).modes.production.reason,'HYBRID_RELEASE');
+    p.step('ordinary words',1000);
+    assert.equal(p.video.muted,false);
+    c.classList.add('ad-showing');
+    p.step('ad copy',1000);
+    assert.equal(p.video.muted,true);
+    p.ui.muteBtn.click();
+    c.classList.remove('ad-showing');
+    p.step('welcome back',1000);
+    p.step('the dow',120000);
+    assert.equal(p.s.manualMuteActive,true);
+    assert.equal(p.video.muted,true);
+  }
+});
+
+test('CNBC Hybrid has its own trace, keeps 5.8 predictions, respects corrections and rolls back in place',async t=>{
+  const p=cutoutPlayer(t,{volumeRampMs:0,confidenceThreshold:60});
+  p.container.dataset.networkName='CNBC';
+  p.advance('ordinary program words',1100);
+  p.container.classList.add('ad-showing');
+  p.advance('ad copy');
+  p.container.classList.remove('ad-showing');
+  p.advance('federal reserve 0');
+  const f=p.w.api.shadowFlag('',false,true);
+  assert.equal(f.liveMode,'hybrid');
+  assert.equal(f.modes.production.reason,'HYBRID_RELEASE');
+  assert.equal(f.modes.production.threshold,65);
+  const batches=await p.summaries();
+  assert.ok(batches.some(b=>b.channel==='CNBC' && b.metrics.hybridLive===1 && !b.metrics.guardedLive));
+  const trace=p.saved.yttv_replay_outbox_1.at(-1).trace;
+  assert.equal(trace.v,3);
+  assert.equal(trace.rows.at(-1)[9]&((1<<14)|1),1<<14);
+  assert.ok(!JSON.stringify(trace).includes('reserve'));
+  p.ui.flagBtn.click();
+  for(let i=0;i<10;i++)p.advance('ordinary words '+i);
+  assert.equal(p.video.muted,true);
+  p.ui.flagBtn.click();
+  p.container.classList.add('ad-showing');
+  p.advance('ad copy');
+  assert.equal(p.video.muted,false);
+  p.ui.settingsBtn.click();
+  assert.ok(p.d.querySelector('#cnbcHybrid').checked);
+  p.d.querySelector('#cnbcHybrid').click();
+  p.d.querySelector('#yttp-save').click();
+  p.advance('ad copy');
+  assert.equal(p.saved.yttv_pair_1,'c'.repeat(64));
+  assert.equal(p.saved.yttp_settings_v5.confidenceThreshold,60);
+  assert.equal(p.w.api.shadowFlag('',false,true).liveMode,'guarded');
+  await p.summaries();
+  assert.equal(p.saved.yttv_replay_outbox_1.at(-1).trace.v,2);
+});
+
+test('Hybrid preserves direct markers and requires a new start after a release or discontinuity',t=>{
+  const {hybridStep}=player(t).w.api;
+  const state={previous:null,muted:false};
+  const step=(reason,old,mute=true)=>hybridStep(state,{reason,mute},old);
+  assert.equal(step('AD_LOCK',1),false);
+  assert.equal(step('LOW_CONFIDENCE',5,false),false);
+  assert.equal(step('CONFIDENCE_HIGH',0),true);
+  assert.equal(step('AD_LOCK',2),true);
+  assert.equal(step('AD_LOCK',4),false);
+  assert.equal(step('CONFIDENCE_HIGH',1),false);
+  for(const marker of ['PLAYER_AD','START_PLAYER','START_REPEAT']){
+    assert.equal(step(marker,0),true);
+    assert.equal(step('AD_LOCK',5),false);
   }
 });
