@@ -891,6 +891,7 @@
   const networkKey = value => value.toUpperCase().replace(/[^A-Z0-9]/g,'');
   const networkNames = new Map(networks.map(name=>[networkKey(name),name]));
   for (const [alias,name] of Object.entries({
+    BLOOMBERG:'Bloomberg TV',
     FOXSPORTS1:'FS1',FOXSPORTS2:'FS2',FOXNEWSCHANNEL:'Fox News',FOXBUSINESSNETWORK:'Fox Business',
     BTN:'Big Ten Network',ACCN:'ACC Network',SECN:'SEC Network',NATGEO:'National Geographic',
     USA:'USA Network',CW:'The CW',KUSA:'NBC',KCNC:'CBS',KDVR:'FOX',KMGH:'ABC',

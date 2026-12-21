@@ -699,6 +699,28 @@ test('channel detection splits queued playback and flags across watches, includi
   assert.equal(p.saved.yttv_outbox_1[0].channel,'CNBC');
 });
 
+test('Bloomberg labels report Bloomberg TV without matching captions or unrelated titles',t=>{
+  const p=player(t);
+  const container=p.video.parentElement;
+  const channel=()=>p.w.api.shadowFlag('',false,true).channel;
+  p.d.title='Interview with Michael Bloomberg - YouTube TV';
+  p.step('Bloomberg',1100);
+  assert.equal(channel(),'Unknown');
+  for(const label of ['Bloomberg','Bloomberg TV','BLOOMBERG HD']){
+    container.dataset.networkName=label;
+    p.step('ordinary program',1100);
+    assert.equal(channel(),'Bloomberg TV',label);
+  }
+  delete container.dataset.networkName;
+  p.d.title='Market coverage - Bloomberg - YouTube TV';
+  assert.equal(channel(),'Bloomberg TV');
+  p.d.title='YouTube TV';
+  container.insertAdjacentHTML('beforeend','<img class="network-logo" alt="Bloomberg logo">');
+  assert.equal(channel(),'Bloomberg TV');
+  container.dataset.networkName='CNBC';
+  assert.equal(channel(),'Unknown');
+});
+
 test('channel reporting ignores captions and unrelated logos, handles conflicts and clears overrides',t=>{
   const p=player(t);
   p.step('CNBC');
