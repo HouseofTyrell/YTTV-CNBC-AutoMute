@@ -190,6 +190,10 @@ Use the **script speaker** to hold mute until you click that same button again. 
 
 Install the script using the link above, open YouTube TV, and enable closed captions in the player. The script can hide the text while continuing to read it. It runs on YouTube TV across channels and is tuned for CNBC.
 
+During a manual hold, the script mutes the audio and video elements in this tab and sets their volume to zero. This protects against a player clearing just the mute flag during an ad or player swap. Releasing the hold restores the saved volume and leaves previously muted media muted. The main player resumes automatic detection. Other tabs keep their own controls.
+
+Under **Settings → Tuning → Shadow results and overnight reports**, **Manual mute repairs in this tab** counts resets of mute, volume or both while held. The counters stay in this tab and reset on reload. A reset of both properties at once can still expose a short burst before the browser delivers an event. The counters measure repairs and cannot prove what reached the speakers.
+
 **Start muted** is off by default. Open the gear, select **General → Start muted on page load**, then **Save & Apply**. On your next page load, the script holds manual mute through channel changes. Click the speaker to resume automatic detection. The current ad may still be muted. A native mute that was already active stays under your control.
 
 ### Upgrading from v4.5.2

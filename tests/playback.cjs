@@ -2229,3 +2229,129 @@ test('Hybrid preserves direct markers and requires a new start after a release o
     assert.equal(step('AD_LOCK',5),false);
   }
 });
+
+test('manual mute keeps the outgoing video silent through a player swap',t=>{
+  const p=player(t,{startMuted:true,volumeRampMs:0});
+  const next=p.d.createElement('video');
+  next.volume=.32;
+  p.video.replaceWith(next);
+  p.step('next program');
+  assert.equal(p.video.muted,true,'outgoing video was unmuted by bindPlayer');
+  assert.equal(next.muted,true);
+  p.ui.muteBtn.click();p.step();
+  assert.equal(next.muted,false);
+  assert.equal(next.volume,.32);
+});
+
+test('manual mute blocks a reset before volumechange and stays local to the tab',t=>{
+  const p=player(t,{volumeRampMs:0},{volume:.17});
+  const other=player(t,{volumeRampMs:0},{volume:.53});
+  p.video.parentElement.dataset.networkName='Bloomberg';
+  other.video.parentElement.dataset.networkName='CNBC';
+  p.ui.muteBtn.click();
+  const defer=e=>e.stopImmediatePropagation();
+  p.w.addEventListener('volumechange',defer,true);
+  p.video.muted=false;
+  assert.equal(p.video.muted,false);
+  assert.equal(p.video.volume,0,'player could emit sound before the asynchronous event');
+  p.w.removeEventListener('volumechange',defer,true);
+  p.video.dispatchEvent(new p.w.Event('volumechange'));
+  assert.equal(p.video.muted,true);
+  p.video.volume=.9;
+  p.video.dispatchEvent(new p.w.Event('volumechange'));
+  assert.equal(p.video.volume,0);
+  assert.equal(other.video.muted,false);
+  assert.equal(other.video.volume,.53);
+  p.ui.muteBtn.click();p.step();
+  assert.equal(p.video.muted,false);
+  assert.equal(p.video.volume,.17);
+});
+
+test('manual hold silences overlapping media before the next detector tick',async t=>{
+  const p=player(t,{startMuted:true,volumeRampMs:0});
+  const incoming=p.d.createElement('video');
+  const sound=p.d.createElement('audio');
+  incoming.volume=.31;
+  sound.volume=.13;
+  sound.muted=true;
+  p.video.parentElement.append(incoming,sound);
+  incoming.dispatchEvent(new p.w.Event('play'));
+  assert.equal(incoming.muted,true);
+  await Promise.resolve();
+  assert.equal(sound.volume,0);
+  sound.muted=false;
+  sound.dispatchEvent(new p.w.Event('volumechange'));
+  assert.equal(sound.muted,true);
+  p.ui.muteBtn.click();p.step();
+  assert.equal(incoming.muted,false);
+  assert.equal(incoming.volume,.31);
+  assert.equal(sound.volume,.13);
+  assert.equal(sound.muted,true);
+});
+
+test('leaving a manual hold respects native mute, native zero volume and active automated mutes',t=>{
+  for(const initial of [{muted:true,volume:.2},{muted:false,volume:0}]){
+    const p=player(t,{startMuted:true,volumeRampMs:0},initial);
+    p.ui.muteBtn.click();p.step();
+    assert.equal(p.video.muted,initial.muted);
+    assert.equal(p.video.volume,initial.volume);
+  }
+  const p=player(t,{volumeRampMs:0});
+  p.video.parentElement.classList.add('ad-showing');
+  p.step('ad');
+  p.ui.muteBtn.click();
+  p.ui.muteBtn.click();
+  p.step('still an ad');
+  assert.equal(p.video.muted,true);
+  p.video.parentElement.classList.remove('ad-showing');
+  p.step('and we are back');
+  assert.equal(p.video.muted,false);
+  assert.equal(p.video.volume,.4);
+});
+
+test('manual mute logs repairs locally and restores volume after a combined reset',t=>{
+  const p=player(t,{startMuted:true,volumeRampMs:0},{volume:.23});
+  // Model a browser queuing the notification until both properties change.
+  const defer=e=>e.stopImmediatePropagation();
+  p.w.addEventListener('volumechange',defer,true);
+  p.video.muted=false;
+  p.video.volume=.9;
+  p.w.removeEventListener('volumechange',defer,true);
+  p.video.dispatchEvent(new p.w.Event('volumechange'));
+  assert.equal(p.video.muted,true);
+  assert.equal(p.video.volume,0);
+  p.ui.settingsBtn.click();
+  p.d.querySelector('#shadowTitle').click();
+  assert.match(p.d.querySelector('#shadowStats').textContent,/Manual mute repairs in this tab · mute 0 · volume 0 · both 1/);
+  p.ui.muteBtn.click();p.step();
+  assert.equal(p.video.volume,.23);
+  assert.equal(p.video.muted,false);
+  p.video.volume=.77;
+  p.video.dispatchEvent(new p.w.Event('volumechange'));
+  assert.equal(p.video.volume,.77);
+});
+
+test('manual mute protects a hidden tab and a soft mute through replacement and reuse',async t=>{
+  const p=player(t,{useTrueMute:false,volumeRampMs:0});
+  Object.defineProperty(p.d,'hidden',{value:true,configurable:true});
+  p.video.parentElement.classList.add('ad-showing');
+  p.step('ad');
+  assert.equal(p.video.volume,.01);
+  p.ui.muteBtn.click();
+  assert.equal(p.video.volume,0);
+  const replacement=p.d.createElement('video');
+  replacement.volume=.21;
+  p.video.replaceWith(replacement);
+  await Promise.resolve();
+  assert.equal(replacement.muted,true);
+  assert.equal(replacement.volume,0);
+  p.step('ad');
+  replacement.parentElement.classList.remove('ad-showing');
+  replacement.replaceWith(p.video);
+  p.step('and we are back');
+  assert.equal(p.video.muted,true);
+  assert.equal(p.video.volume,0);
+  p.ui.muteBtn.click();p.step();
+  assert.equal(p.video.volume,.4);
+  assert.equal(p.video.muted,false);
+});

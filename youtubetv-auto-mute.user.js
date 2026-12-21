@@ -1987,6 +1987,7 @@
       's observed · ' + totals.matches + ' repeat hits · ' + totals.flags + ' flags\n' +
       'Manual hold ' + (State.manualMuteActive ? 'on' : 'off') + ' · ' +
       Math.round(totals.manualMs/1000) + 's held · ' + totals.manualFlags + ' flags while held\n' +
+      'Manual mute repairs in this tab · mute '+manualRepairs.unmute+' · volume '+manualRepairs.volume+' · both '+manualRepairs.both+'\n'+
       Object.keys(holdLimits).map(name => modeLabel(name)+' · '+totals[holdField(name,'bridged')]+
         ' gaps bridged · '+totals[holdField(name,'delayed')]+' delayed releases · '+
         (totals[holdField(name,'delayMs')]/1000).toFixed(1)+'s total delay').join('\n')+'\n' +
@@ -2268,7 +2269,7 @@
         if (State.manualMuteActive) sessionStorage.setItem(manualKey,'1');
         else sessionStorage.removeItem(manualKey);
       } catch {}
-      if (State.manualMuteActive && State.videoRef) holdManualMute(State.videoRef);
+      syncManualHold();
       syncManualButton();
       if (S.passiveLogging) { passiveEvent(State.manualMuteActive ? 'manual_mute_on' : 'manual_mute_off'); schedulePassiveFlush(); }
       log(`Manual mute ${State.manualMuteActive?'ENABLED':'DISABLED'}`);
@@ -2447,20 +2448,79 @@
     btn.style.background = State.manualMuteActive ? '#8b0000' : '#444';
   }
 
-  // Player resets and native unmute events must never release the explicit speaker lock.
+  // A volumechange event arrives after the write. Keep two independent
+  // barriers on this tab so clearing muted alone cannot expose the sound.
+  // Weak keys let replaced players disappear without ever unmuting them.
+  const heldMedia = new WeakMap();
+  const manualRepairs = {unmute:0, volume:0, both:0};
   function holdManualMute(video) {
-    if (audio?.video === video) {
-      const a = audio;
-      const restore = a.frame || !a.hard;
+    const a = audio?.video === video ? audio : null;
+    let saved = heldMedia.get(video);
+    if (saved?.writing) return;
+    if (!saved) {
+      saved = {
+        muted: a?.hard ? false : video.muted,
+        volume: a && (a.frame || !a.hard) ? a.volume : video.volume
+      };
+      heldMedia.set(video,saved);
+    } else if (!video.muted || video.volume !== 0) {
+      manualRepairs[video.muted ? 'volume' : video.volume ? 'both' : 'unmute']++;
+    }
+    if (a) {
       if (a.frame) cancelAnimationFrame(a.frame);
-      a.frame = 0;
-      a.hard = a.expectedMute = true;
+      audio = null;
+    }
+    // Some media implementations notify synchronously during these writes.
+    saved.writing = true;
+    try {
       if (!video.muted) video.muted = true;
-      if (restore) video.volume = a.volume;
-      a.volume = a.expected = video.volume;
-    } else if (!video.muted) {
-      audio = {video, hard:true, expectedMute:true, volume:video.volume, expected:video.volume};
-      video.muted = true;
+      if (video.volume !== 0) video.volume = 0;
+    } finally { saved.writing = false; }
+  }
+
+  function restoreHeldMedia(video) {
+    const saved = heldMedia.get(video);
+    if (!saved) return;
+    heldMedia.delete(video);
+    if (!video.muted) video.muted = true;
+    if (video.volume !== saved.volume) video.volume = saved.volume;
+    if (saved.muted) return;
+    if (video === State.videoRef) {
+      // Hand ownership to normal detection. Never force audible playback
+      // between manual hold and an automatic commercial mute.
+      audio = {video,hard:true,expectedMute:true,volume:saved.volume,expected:saved.volume};
+    } else {
+      video.muted = false;
+    }
+  }
+
+  // YouTube TV can start a second media element while the old video is
+  // still connected. A query for the main video alone misses this overlap.
+  function protectMedia(event) {
+    const v = event.target;
+    if (v.nodeName !== 'VIDEO' && v.nodeName !== 'AUDIO') return;
+    if (State.manualMuteActive) holdManualMute(v);
+    else if (heldMedia.has(v)) restoreHeldMedia(v);
+  }
+  for (const type of ['loadstart','loadedmetadata','canplay','play','playing','volumechange'])
+    document.addEventListener(type,protectMedia,true);
+
+  const manualObserver = new MutationObserver(changes=>{
+    if (!State.manualMuteActive) return;
+    for (const change of changes) for (const el of change.addedNodes) {
+      if (el.nodeType !== 1) continue;
+      if (el.nodeName==='VIDEO' || el.nodeName==='AUDIO') holdManualMute(el);
+      if (el.firstElementChild) el.querySelectorAll('video,audio').forEach(holdManualMute);
+    }
+  });
+  function syncManualHold() {
+    if (State.manualMuteActive) {
+      manualObserver.observe(document.documentElement,{subtree:true,childList:true});
+      if (audio) holdManualMute(audio.video);
+      document.querySelectorAll('video,audio').forEach(holdManualMute);
+    } else {
+      manualObserver.disconnect();
+      document.querySelectorAll('video,audio').forEach(restoreHeldMedia);
     }
   }
 
@@ -2484,7 +2544,7 @@
   function onVolumeChange(event) {
     const video = event.currentTarget;
     if (State.manualMuteActive) {
-      if (!video.muted) holdManualMute(video);
+      holdManualMute(video);
       return;
     }
     reconcileAudio();
@@ -2696,9 +2756,13 @@
     State.videoRef?.removeEventListener('seeking',onCutoutSeek);
     nativeIntentUntil = 0;
     State.videoRef?.removeEventListener('volumechange', onVolumeChange);
-    if (audio?.video !== video) releaseAudio();
+    if (audio && audio.video !== video) {
+      if (State.manualMuteActive) holdManualMute(audio.video);
+      else releaseAudio();
+    }
     State.videoRef = video;
     if (!video) return;
+    if (!State.manualMuteActive) restoreHeldMedia(video);
     video.addEventListener('seeking',onCutoutSeek);
     video.addEventListener('volumechange', onVolumeChange);
     if (restorePending) {
@@ -3888,6 +3952,7 @@
   State.manualMuteActive = S.startMuted;
   try { State.manualMuteActive ||= sessionStorage.getItem(manualKey) === '1'; } catch {}
   State.reset(false);
+  syncManualHold();
   startLoop();
 
   // Passive logging session start
