@@ -11,9 +11,11 @@ REASONS = 'START_PLAYER START_REPEAT corroborated CC_EXTENSION HOLD_WAIT HOLD_CO
 HYBRID_REASONS = ['HYBRID_RELEASE', 'HYBRID_HOLD']
 # Flags, in bit order, followed by the prediction mask in the userscript's modes order.
 # Bits 14–15 are a single selector. Version 1 uses 0 (Hold), 1 (Break
-# Start) or 2 (Conservative). Versions 2 and 3 use 3 for Guarded and CNBC Hybrid, respectively.
+# Start) or 2 (Conservative). Guarded (v2) and CNBC Hybrid (v3 and v4) use 3.
 BITS = ('fresh newLine unavailable mild captions bottom playByPlay fingerprint manual paused '
         'unmuteOverride muteOverride active requestedMute startLive conservativeLive playerMarker nativeUnmute').split()
+PROBES = ('player root', 'ad controls present', 'other player marked', 'selected video inactive', 'other video playing',
+          'ad control has layout')
 MODES = ('production aggressive conservative adaptive breakHold legacy516 legacy520 hold30 '
          'confirmedBreak adaptiveSports commentaryGuard hold15 adEvidence breakStart').split()
 MAX_GAP = 2500
@@ -37,16 +39,18 @@ def accept(db, source, channel, stamp, packet):
     if type(packet) is not dict or set(packet) != {'v','sid','seq','start','rows'}:
         raise ValueError()
     sid,seq,start,rows = (packet[k] for k in ('sid','seq','start','rows'))
-    if (type(packet['v']) is not int or packet['v'] not in (1,2,3) or not valid_ref([sid,seq,0]) or
+    if (type(packet['v']) is not int or packet['v'] not in (1,2,3,4) or not valid_ref([sid,seq,0]) or
             type(start) is not int or type(rows) is not list or not 1<=len(rows)<=128):
         raise ValueError()
     # Offset, flags, score, live threshold, caption gap, lock, votes, rolling
     # caption count, production reason, predictions, then (signal ID, weight).
-    hybrid = packet['v']==3
+    hybrid = packet['v']>=3
+    flag_count = len(BITS) + (len(PROBES) if packet['v']==4 else 0)
+    mode_count = len(MODES) + max(0,packet['v']-2)
     if hybrid and channel!='CNBC':
         raise ValueError()
     reasons = REASONS + HYBRID_REASONS if hybrid else REASONS
-    limits=(60000,(1<<len(BITS))-1,100,100,60000,120,6,41,len(reasons)-1,(1<<(len(MODES)+int(hybrid)))-1)
+    limits=(60000,(1<<flag_count)-1,100,100,60000,120,6,41,len(reasons)-1,(1<<mode_count)-1)
     prev=0
     for i,row in enumerate(rows):
         if (type(row) is not list or not 10<=len(row)<=10+2*len(SIGNALS) or len(row)%2 or
@@ -59,7 +63,7 @@ def accept(db, source, channel, stamp, packet):
         if row[1] & (1<<17):
             if not row[1] & (1<<10) or row[1] & ((1<<8)|(1<<9)|(1<<13)):
                 raise ValueError()
-        if packet['v'] in (2,3):
+        if packet['v']>=2:
             if live!=3 or channel not in ('CNBC','TNT'):
                 raise ValueError()
         elif live==3 or (live and channel!='TNT') or row[9]&1 != (row[9]>>(11,13,2)[live])&1:
@@ -242,6 +246,8 @@ class Run:
 
     def name(self):
         if not self.config:
+            if self.mode==len(MODES)+1:
+                return 'Hybrid 5.9.0'
             return 'Guarded 5.8.0' if self.mode==len(MODES) else MODE_NAMES[self.mode]
         threshold,dwell,hold,gate=self.config
         return f'{gate} · {threshold} · {dwell/1000:g}s · {hold/1000:g}s'
@@ -264,8 +270,18 @@ def compare(db,source,channel,lo,hi,*,include_modes=False,version=None):
     for raw, in db.execute('SELECT payload FROM snapshots WHERE source=? AND channel=? AND stamp BETWEEN ? AND ?',
                            (source,channel,lo//1000,hi//1000+64)):
         f=json.loads(raw)
-        if version is not None and {'guarded':2,'hybrid':3}.get(f.get('liveMode'),1) != version:
-            continue
+        if version is not None:
+            expected={'guarded':2,'hybrid':3}.get(f.get('liveMode'),1)
+            if expected==3 and 'frame' in f:
+                # Versions 3 and 4 share snapshot format. Match by the actual
+                # packet, using the session only if this packet was lost.
+                sid,seq,_=f['frame']
+                found=db.execute('SELECT version FROM traces WHERE source=? AND sid=? AND channel=? '
+                                 'ORDER BY seq=? DESC LIMIT 1',(source,sid,channel,seq)).fetchone()
+                if found:
+                    expected=found[0]
+            if expected!=version:
+                continue
         # Keep reports of real interventions even if their trace was lost.
         # They are never used in detector accuracy unless the exact frame links.
         event_at=f.get('endedAt',f['at'])
@@ -284,9 +300,10 @@ def compare(db,source,channel,lo,hi,*,include_modes=False,version=None):
             labels[tuple(f['frame'])].append((at,f['expected']=='ad',f['modes']['production']['mute']))
     runs=[Run()]+[Run(c) for c in GRID]
     if include_modes:
-        runs.extend(Run(mode=i) for i in range(1,len(MODES)+int(version==3)))
+        runs.extend(Run(mode=i) for i in range(1,len(MODES)+{3:1,4:2}.get(version,0)))
     last=None
     first_at=last_at=None
+    probes=[0]*len(PROBES) if version==4 else []
     samples=span=segments=manual=active=0
     for sid,seq,start,raw in db.execute(
             'SELECT sid,seq,start,frames FROM traces WHERE source=? AND channel=? AND end>=? AND start<? '
@@ -320,6 +337,8 @@ def compare(db,source,channel,lo,hi,*,include_modes=False,version=None):
                     active+=dt
             last=(sid,seq,at,row[1])
             samples+=1
+            for bit in range(len(probes)):
+                probes[bit]+=bool(row[1] & (1<<(len(BITS)+bit)))
             marks=set(labels.get((sid,seq,i),()))
             label=None
             if len(marks)==1:
@@ -339,7 +358,7 @@ def compare(db,source,channel,lo,hi,*,include_modes=False,version=None):
     if last:
         for r in runs:
             r.timing.finish(last[2])
-    return runs,dict(samples=samples,span=span,segments=segments,manual=manual,active=active,
+    return runs,dict(samples=samples,probes=probes,span=span,segments=segments,manual=manual,active=active,
                      first_at=first_at,last_at=last_at,interventions=interventions,unlinked=len(labels)-len(runs[0].labels))
 
 
@@ -450,6 +469,9 @@ def summary(runs,stats):
     lines=[f"{samples:,} decisions · {stats['span']/60000:.1f} min in {stats['segments']} continuous segments · "
            f"{stats['manual']/60000:.1f} min manually muted · {stats['active']/60000:.1f} min active tuning",
            f"{len(live.labels)} linked flag moments · {stats['unlinked']} unavailable or ambiguous references"]
+    if samples and stats.get('probes'):
+        lines.append('Player observations (% of decisions, sampled once a second) · ' +
+                     ' · '.join(f'{key} {n/samples:.1%}' for key,n in zip(PROBES,stats['probes'])))
     if stats.get('first_at') is not None:
         def local(ms):
             return datetime.fromtimestamp(ms/1000).strftime('%Y-%m-%d %H:%M:%S')
@@ -494,7 +516,7 @@ def summary(runs,stats):
 
 def report(db,lo,hi,labels):
     lines=['## Offline backtest', '',
-           f'{len(MODES)} recorded modes (plus Guarded for Hybrid traces) and {len(GRID)} simulated rules per device and channel. '
+           f'{len(MODES)} recorded modes (plus Guarded for Hybrid and Hybrid 5.9.0 for v4) and {len(GRID)} simulated rules per device and channel. '
            'These are predictions, even during a manual mute. The live row includes effects of earlier corrections. '
            'Simulations never use labels as inputs. Recorded signal weights can retain effects of earlier browser state.',
            'Only explicit labels are scored. Flags select difficult moments and cannot measure overall accuracy. '
@@ -517,7 +539,7 @@ def report(db,lo,hi,labels):
                      (lo,hi)).fetchall()
     for source,channel,version in pairs:
         name=labels.get(source,'LAN '+source[:8])
-        suffix=' · Hybrid live' if version==3 else ' · Guarded live' if version==2 else ' · previous live mode' if channel in ('CNBC','TNT') else ''
+        suffix=' · Hybrid 5.9.1 live' if version==4 else ' · Hybrid live' if version==3 else ' · Guarded live' if version==2 else ' · previous live mode' if channel in ('CNBC','TNT') else ''
         lines+=['',f'### {name} · {channel}{suffix}','']
         lines+=summary(*compare(db,source,channel,lo,hi,include_modes=True,version=version))
     if not pairs:

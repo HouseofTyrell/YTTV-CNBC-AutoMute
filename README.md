@@ -8,9 +8,13 @@
 
 A Tampermonkey/Greasemonkey userscript that automatically mutes advertisements on YouTube TV using signal-aggregation confidence scoring.
 
-## CNBC Hybrid (v5.9.0)
+## CNBC Hybrid (v5.9.1)
 
-On identified CNBC, **Live · Hybrid** uses Guarded 5.8.0 for commercial starts and the isolated 4.5.2 detector at its original defaults for returns. A new mute or direct player or repeat marker takes priority over a simultaneous return. Once Hybrid releases, the same Guarded lock cannot mute the show again on its own. Explicit ad corrections and restored mutes retain their Guarded protection. A program cue inside an unmarked commercial can still bring audio back early.
+On CNBC, **Live · Hybrid** keeps the 5.9.0 combination of Guarded starts and 4.5.2 returns. Player markers and recognized repeats still mute immediately. Other starts must persist for 250 ms, or two seconds for conversational captions scoring at most five points above the effective threshold. This filters brief dips in show audio.
+
+For 30 seconds after a player marker ends, a fresh speaker cue can also restore sound. Without a speaker cue, two fresh caption updates one to six seconds apart can do the same. Sales cues or unavailable captions reset the pair. A new direct ad signal cancels the return check. A clean caption inside an unmarked ad can still release early. Explicit corrections and restored mutes keep their Guarded protection.
+
+This release also recognizes Bloomberg and Bloomberg TV+ 4K as Bloomberg TV and hardens manual mute during player swaps. See the manual mute section for local repair counts.
 
 Leave your threshold as it is. Hybrid runs even with shadow reporting off. To return to 5.8.0 on CNBC, uncheck **CNBC Hybrid** in **Settings → General** and save. Existing opt-outs from Guarded stay in effect. The userscript name, pairing and manual mute controls are unchanged.
 
@@ -44,7 +48,7 @@ python3 -I ~/.local/lib/yttv/nightly.py backtest --hours 2
 
 The default window is 24 hours. The nightly job prunes decision traces older than seven days. Summaries and flag snapshots retain their existing 31-day policy. Reports persist. Traces use the existing encrypted LAN connection and a separate queue capped at 128 packets with a 24-hour retry limit. Closing a tab, a network outage or a very busy session may leave gaps. A delayed or missing trace never counts as a matched flag.
 
-Each device and channel gets 14 recorded predictions and 64 experimental rules. CNBC Hybrid also records Guarded as a fifteenth prediction. Compare ad and show matches separately. The grid tries scores 60, 65, 70 and 75, waits of zero or 0.9 seconds and holds of zero, 6, 15 or 30 seconds after qualifying evidence. The supported rule requires an additional sales cue for a score-based start. Both rules honor direct player markers, explicit break or ad phrases and paired sales/contact cues immediately. A return phrase or fresh play-by-play without sales cues can end a simulated hold. Each rule tracks its own timer.
+Each device and channel gets 14 recorded predictions and 64 experimental rules. CNBC Hybrid also records Guarded as a fifteenth prediction and, from 5.9.1 onward, the original Hybrid as a sixteenth. Compare ad and show matches separately. The grid tries scores 60, 65, 70 and 75, waits of zero or 0.9 seconds and holds of zero, 6, 15 or 30 seconds after qualifying evidence. The supported rule requires an additional sales cue for a score-based start. Both rules honor direct player markers, explicit break or ad phrases and paired sales/contact cues immediately. A return phrase or fresh play-by-play without sales cues can end a simulated hold. Each rule tracks its own timer.
 
 These simulations recombine observed numeric weights. They cannot recover new words, rerun arbitrary caption rules, or completely remove the effects of earlier corrections on the original signal weights. The simulated score starts at 50 and omits the correction signal and browser lock floor. It is distinct from the saved live threshold. The report gives ad and show matches equal weight when ranking, excludes missing, conflicting and forced-override labels, and leaves passive time unscored. When both periods contain at least two examples of each class, later flags are reserved for evaluation with a two-minute gap. Sparse results are exploratory. Changes are never applied automatically.
 
@@ -90,7 +94,9 @@ To return to Conservative alone, clear **Settings → General → Add Break Star
 - A repeat requires three distinct six-word fragments from one prior flag in the same order within four seconds, on the same channel, at least two minutes later. A match can add up to 12 seconds of mute time. Specific program cues can end it earlier. Conservative continues independently. A new ad without a player cue or matching captions can still get through.
 - Up to 128 openings are kept locally for matching for 30 days. **Forget fingerprints** clears them. A show correction or a **Missed cutout** report can retire an incorrect match. Captions and fingerprints stay on the device.
 
-Update the collector before installing v5.9.0. Hybrid summaries carry `hybridLive` and flags use `liveMode: hybrid`. In CNBC version 3 traces, bit 0 is Hybrid and bit 14 of the prediction mask records Guarded 5.8.0 independently on the same frame. Compare those rows in offline backtesting. This adds no caption text or media to uploads.
+Update the collector before installing v5.9.1. Hybrid summaries carry `hybridLive` and flags use `liveMode: hybrid`. In CNBC trace versions 3 and 4, prediction bit 0 is the live decision and bit 14 is Guarded 5.8.0. Version 4 adds Hybrid 5.9.0 in bit 15. The replay report separates the versions.
+
+On paired CNBC Hybrid clients with backtesting enabled, version 4 also samples six yes/no observations once a second. Flag bits 18 through 23 record the expected player container, known ad controls, another player with an ad class, an inactive selected video, a second playing video and whether an ad control has a layout box. These observations help diagnose missing player markers. They never trigger audio changes. No labels, captions, URLs, screenshots or media are sent.
 
 Guarded summaries carry `guardedLive` and flags record `liveMode`. Guarded traces use protocol version 2 and the production bit. Earlier modes keep the version 1 layout. The comparison report separates Guarded sessions by device and channel so that earlier production behavior stays out of the Guarded results. Break Start's extra time refers to its own baseline, Conservative on TNT with the default settings and Break Hold 15s on CNBC. Player markers can miss unmarked ads and cannot confirm an accurate program return.
 

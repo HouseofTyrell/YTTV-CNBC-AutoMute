@@ -146,7 +146,7 @@ REASONS = {
     'PROGRAM_QUORUM_MET': 'Enough program votes',
     'CHECKING_RETURN': 'Holding mute pending return',
     'CHECKING_AD': 'Waiting for stronger ad evidence',
-    'HYBRID_RELEASE': '4.5.2 released the Guarded mute',
+    'HYBRID_RELEASE': 'Hybrid delayed or released the Guarded mute',
     'HYBRID_HOLD': 'Waiting for a 4.5.2 release',
     'LOW_CONFIDENCE': 'Score below ad range',
 }

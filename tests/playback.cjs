@@ -22,7 +22,7 @@ function player(t, options={}, initial={}, restore=false, storage={}, held=false
   w.alert=()=>{};
   if (held) w.sessionStorage.setItem("yttv_manual_hold","1");
   if (restore) w.sessionStorage.setItem("yttp_mute_persist_v5",JSON.stringify({url:w.location.href,t:time}));
-  w.eval(script.replace(/\}\)\(\);\s*$/, 'window.api={State,NS,hybridStep,guardedDecision,newDetector,tick,noteAudioIntent,updateReview,shadowSample,shadowFlag,syncShadow,pairServer,totals,library,get predictions(){return previous}};})();'));
+  w.eval(script.replace(/\}\)\(\);\s*$/, 'window.api={State,NS,timing591,hybridStep,guardedDecision,newDetector,tick,noteAudioIntent,updateReview,shadowSample,shadowFlag,syncShadow,pairServer,totals,library,get predictions(){return previous}};})();'));
   const {State:s,NS:ui,tick}=w.api;
   function step(line,dt=150) {
     if(line!==undefined) cc.textContent=line;
@@ -706,7 +706,7 @@ test('Bloomberg labels report Bloomberg TV without matching captions or unrelate
   p.d.title='Interview with Michael Bloomberg - YouTube TV';
   p.step('Bloomberg',1100);
   assert.equal(channel(),'Unknown');
-  for(const label of ['Bloomberg','Bloomberg TV','BLOOMBERG HD']){
+  for(const label of ['Bloomberg','Bloomberg TV','Bloomberg TV+ 4K','BLOOMBERG HD']){
     container.dataset.networkName=label;
     p.step('ordinary program',1100);
     assert.equal(channel(),'Bloomberg TV',label);
@@ -1607,6 +1607,10 @@ test('only identified TNT and CNBC skip the hold, including without reporting, w
     p.video.parentElement.dataset.networkName=channel;
     p.step('ordinary program',1100);
     p.step('back after this');
+    if(channel==='CNBC'){
+      assert.equal(p.video.muted,false);
+      p.step('back after this',250);
+    }
     assert.equal(p.video.muted,true);
     p.step('>> federal reserve');
     const guarded=['TNT','CNBC'].includes(channel);
@@ -2192,7 +2196,8 @@ test('CNBC Hybrid has its own trace, keeps 5.8 predictions, respects corrections
   const batches=await p.summaries();
   assert.ok(batches.some(b=>b.channel==='CNBC' && b.metrics.hybridLive===1 && !b.metrics.guardedLive));
   const trace=p.saved.yttv_replay_outbox_1.at(-1).trace;
-  assert.equal(trace.v,3);
+  assert.equal(trace.v,4);
+  assert.ok(trace.rows.at(-1)[1] & (1<<18));
   assert.equal(trace.rows.at(-1)[9]&((1<<14)|1),1<<14);
   assert.ok(!JSON.stringify(trace).includes('reserve'));
   p.ui.flagBtn.click();
@@ -2354,4 +2359,67 @@ test('manual mute protects a hidden tab and a soft mute through replacement and 
   p.ui.muteBtn.click();p.step();
   assert.equal(p.video.volume,.4);
   assert.equal(p.video.muted,false);
+});
+
+test('CNBC timing filters brief starts and never delays a player or repeat start',t=>{
+  const {timing591}=player(t).w.api;
+  const state={};
+  const step=(now,on,reason='',score=70)=>timing591(state,now,on,
+    {score,threshold:65,reason},[{source:'conversational'}],false,{},reason==='PLAYER_AD');
+  assert.equal(step(0,true),false);
+  assert.equal(step(1999,true),false);
+  assert.equal(step(2000,true),true);
+  assert.equal(step(2080,false),false);
+  assert.equal(step(2100,true,'',71),false);
+  assert.equal(step(2349,true),false);
+  assert.equal(step(2350,true),true);
+  assert.equal(step(2360,false),false);
+  assert.equal(step(2400,true),false);
+  assert.equal(step(2401,true,'START_REPEAT'),true);
+  assert.equal(step(2402,true),true);
+  assert.equal(step(2500,false),false);
+  assert.equal(step(2600,true,'PLAYER_AD'),true);
+});
+
+test('CNBC return needs a clean speaker cue or two fresh caption updates after the marker',t=>{
+  const {timing591}=player(t).w.api;
+  const state={};
+  const step=(now,marker=false,sources=[],fresh=true,unavailable=false)=>timing591(
+    state,now,true,{},sources.map(source=>({source})),fresh,{captionsExist:true,unavailable},marker);
+  assert.equal(step(0,true),true);
+  assert.equal(step(100,false,['speakerMarker','brandDetected']),true);
+  assert.equal(step(200,false,['speakerMarker'],false),true);
+  assert.equal(step(300,false,['speakerMarker']),false);
+  assert.equal(step(400),false);
+  assert.equal(step(500,true),true);
+  assert.equal(step(600),true);
+  assert.equal(step(1600,false,['urlOrPhone']),true);
+  assert.equal(step(1700),true);
+  assert.equal(step(2700,false,[],true,true),true);
+  assert.equal(step(2800),true);
+  assert.equal(step(8801),true);
+  assert.equal(step(9800),true);
+  assert.equal(step(9801),false);
+  assert.equal(step(10000,true),true);
+  assert.equal(step(10100),true);
+  assert.equal(step(40101,false,['speakerMarker']),true);
+});
+
+test('CNBC replay isolates other players and retains the original prediction during a wait',async t=>{
+  const p=cutoutPlayer(t,{volumeRampMs:0,confidenceThreshold:60});
+  p.container.dataset.networkName='CNBC';
+  p.container.insertAdjacentHTML('beforeend','<div hidden class="ytp-ad-text">Private label</div>');
+  p.d.body.insertAdjacentHTML('beforeend','<div class="html5-video-player ad-showing"></div>');
+  p.advance('ordinary program',1100);
+  p.advance('back after this',100);
+  assert.equal(p.video.muted,false);
+  await p.summaries();
+  const trace=p.saved.yttv_replay_outbox_1.at(-1).trace;
+  const row=trace.rows.at(-1);
+  assert.equal(trace.v,4);
+  assert.equal((row[1]>>18)&7,7);
+  assert.equal(row[1] & (1<<16),0);
+  assert.equal(row.slice(10).some((v,i)=>i%2===0 && v===0),false);
+  assert.equal(row[9]&0xc001,0xc000);
+  assert.ok(!JSON.stringify(trace).includes('Private'));
 });

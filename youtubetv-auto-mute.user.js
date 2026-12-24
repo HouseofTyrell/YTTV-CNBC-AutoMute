@@ -2,7 +2,7 @@
 // @name         YTTV Auto-Mute (v5.1.0)
 // @namespace    http://tampermonkey.net/
 // @description  Mute YouTube TV commercial breaks using captions and player signals. Includes optional start muted and local diagnostics.
-// @version      5.9.0
+// @version      5.9.1
 // @updateURL    https://raw.githubusercontent.com/HouseofTyrell/YTTV-CNBC-AutoMute/main/youtubetv-auto-mute.user.js
 // @downloadURL  https://raw.githubusercontent.com/HouseofTyrell/YTTV-CNBC-AutoMute/main/youtubetv-auto-mute.user.js
 // @match        https://tv.youtube.com/watch/*
@@ -891,7 +891,7 @@
   const networkKey = value => value.toUpperCase().replace(/[^A-Z0-9]/g,'');
   const networkNames = new Map(networks.map(name=>[networkKey(name),name]));
   for (const [alias,name] of Object.entries({
-    BLOOMBERG:'Bloomberg TV',
+    BLOOMBERG:'Bloomberg TV',BLOOMBERGTV4K:'Bloomberg TV',
     FOXSPORTS1:'FS1',FOXSPORTS2:'FS2',FOXNEWSCHANNEL:'Fox News',FOXBUSINESSNETWORK:'Fox Business',
     BTN:'Big Ten Network',ACCN:'ACC Network',SECN:'SEC Network',NATGEO:'National Geographic',
     USA:'USA Network',CW:'The CW',KUSA:'NBC',KCNC:'CBS',KDVR:'FOX',KMGH:'ABC',
@@ -1072,15 +1072,20 @@
     const {at,rows,signals}=sample, p=rows.production;
     if (replayRun && (at<replayRun.last || at-replayRun.last>2500)) endReplay();
     if (!replayRun) replayRun={id:hex(crypto.getRandomValues(new Uint8Array(8))),seq:0};
-    const flags=[fresh,newLine,env.unavailable,mild,env.captionsExist,env.captionsBottomed,
+    let flags=[fresh,newLine,env.unavailable,mild,env.captionsExist,env.captionsBottomed,
       playByPlay.test(text),matched,State.manualMuteActive,!State.enabled,
       at<State.manualOverrideUntil,at<State.correctionMuteUntil,at<activeUntil,decision.shouldMute,
       liveMode==='breakStart' || usesGuarded(),liveMode==='conservative' || usesGuarded(),
       opening?.playerMarker, State.nativeReturnAt!=null && at>=State.nativeReturnAt &&
         at-State.nativeReturnAt<=2500 && decision.reason==='MANUAL_OVERRIDE'].reduce((n,v,i)=>v?n|(1<<i):n,0);
     State.nativeReturnAt = null;
-    // Replay v3 appends the independent Guarded prediction after the original 14 bits.
-    const baselineBit = liveMode==='hybrid' && guardedMute ? 1<<modes.length : 0;
+    // v4 keeps the v3 Guarded bit and adds the unfiltered Hybrid prediction.
+    let baselineBit = 0;
+    if (liveMode==='hybrid') {
+      flags |= playerDiagnostics(State.videoRef,at);
+      if (guardedMute) baselineBit |= 1<<modes.length;
+      if (hybrid?.baseline ?? guardedMute) baselineBit |= 1<<(modes.length+1);
+    }
     const predictions=modes.reduce((n,name,i)=>rows[name].mute?n|(1<<i):n,baselineBit);
     // Only numbers. Never serialize signal matches, caption text, fingerprints or player metadata.
     const row=[0,flags,p.score,p.threshold,Math.min(60000,Math.max(0,env.noCcMs)),
@@ -1096,7 +1101,7 @@
         replayPacket.trace.rows.length>=128)) sealReplay();
     if (!replayPacket) {
       replayBytes=0;
-      replayPacket={channel,trace:{v:liveMode==='hybrid'?3:usesGuarded()?2:1,sid:replayRun.id,seq:replayRun.seq++,start:at,rows:[]}};
+      replayPacket={channel,trace:{v:liveMode==='hybrid'?4:usesGuarded()?2:1,sid:replayRun.id,seq:replayRun.seq++,start:at,rows:[]}};
     }
     const trace=replayPacket.trace;
     row[0]=at-trace.start;
@@ -1412,13 +1417,31 @@
     kvSet(openingKey,openings);
   }
 
+  const adControls = '.ytp-ad-preview-container,.ytp-ad-text,.ytp-ad-player-overlay-instream-info,'+
+      '.ytp-ad-skip-button,.ytp-skip-ad-button,.ytp-ad-visit-advertiser-button';
+  // Coarse replay-only observations. A hidden control, unrelated player or
+  // inactive video is never evidence for a live mute.
+  function playerDiagnostics(video, at) {
+    if (!video || !hybrid) return 0;
+    if (at-hybrid.probeAt<1000 && hybrid.probeVideo===video) return hybrid.probe;
+    const root = video.closest('.html5-video-player');
+    const elsewhere = [...document.querySelectorAll('.html5-video-player.ad-showing,.html5-video-player.ad-interrupting')]
+      .some(player=>player!==root);
+    const controls = root ? [...root.querySelectorAll(adControls)].filter(node=>
+      node.closest('.html5-video-player')===root) : [];
+    const checks = [!!root, controls.length>0, elsewhere, video.paused || !video.isConnected,
+      [...document.querySelectorAll('video')].some(v=>v!==video && !v.paused && !v.ended),
+      controls.some(node=>node.getClientRects().length>0)];
+    hybrid.probeAt = at;
+    hybrid.probeVideo = video;
+    return hybrid.probe = checks.reduce((bits,v,i)=>v ? bits|(1<<(18+i)) : bits,0);
+  }
+
   function extraPlayerAd(video) {
     const root = video?.closest('.html5-video-player');
     if (!root || !video.isConnected || root.closest('[hidden],[aria-hidden="true"]')) return false;
     if (root.classList.contains('ad-interrupting')) return true;
-    const selector = '.ytp-ad-preview-container,.ytp-ad-text,.ytp-ad-player-overlay-instream-info,'+
-      '.ytp-ad-skip-button,.ytp-skip-ad-button,.ytp-ad-visit-advertiser-button';
-    for (const node of root.querySelectorAll(selector)) {
+    for (const node of root.querySelectorAll(adControls)) {
       if (node.closest('.html5-video-player')!==root || !node.getClientRects().length ||
           node.closest('[hidden],[aria-hidden="true"],.caption-window,.ytp-caption-window-container')) continue;
       const label = [node.getAttribute('aria-label'),node.textContent].join(' ');
@@ -1810,22 +1833,56 @@
     return state.muted;
   }
 
-  function hybridDecision(guarded, video, captionWindow, now) {
+  // Filter the unmodified 5.9.0 stream. Never feed a delayed start or early
+  // return back into the legacy detector or its Guarded lock.
+  function timing591(state, now, on, row, signals, fresh, env, marker) {
+    const direct = marker || ['PLAYER_AD','START_PLAYER','START_REPEAT'].includes(row.reason);
+    if (!on || direct) {
+      state.ready = state.end = state.anchor = null;
+      state.released = false;
+    } else if (!state.on) {
+      const weak = row.score<=row.threshold+5 && signals.some(s=>s.source==='conversational');
+      state.ready = now + (weak ? 2000 : 250);
+    } else if (state.marker) {
+      state.end = now;
+    }
+    state.marker = marker;
+    state.on = on;
+    if (state.end!=null && !state.released && now-state.end<=30000) {
+      if (env.unavailable || signals.some(s=>['hardPhrase','breakCue','brandDetected',
+          'adContext','ctaDetected','offerDetected','urlOrPhone'].includes(s.source))) {
+        state.anchor = null;
+      } else if (fresh && env.captionsExist) {
+        if (signals.some(s=>s.source==='speakerMarker')) state.released = true;
+        else if (state.anchor==null || now-state.anchor>6000) state.anchor = now;
+        else if (now-state.anchor>=1000) state.released = true;
+      }
+    }
+    return on && !state.released && (state.ready==null || now>=state.ready);
+  }
+
+  function hybridDecision(guarded, video, captionWindow, now, signals, fresh, env) {
     try {
       if (!hybrid || now<hybrid.at || now-hybrid.at>2500) {
-        const state = {at:now,previous:null,muted:false};
+        const state = {at:now,previous:null,muted:false,timing:{}};
         state.sample = make452({now:()=>state.at});
         hybrid = state;
       }
       hybrid.at = now;
       const legacyReason = hybrid.sample(video,captionWindow)[2];
-      const mute = hybridStep(hybrid,guarded.row,legacyReason);
+      const baseline = hybridStep(hybrid,guarded.row,legacyReason);
+      const mute = timing591(hybrid.timing,now,baseline,guarded.row,signals,fresh,env,
+        !!(env.domAdShowing || opening?.playerMarker));
       // An explicit ad correction or a restored mute keeps its original Guarded
       // protection. A normal Guarded return or the original deadline clears it.
       if (guardedState.explicitUntil) {
-        if (guarded.row.mute && now<guardedState.explicitUntil) return guarded;
+        if (guarded.row.mute && now<guardedState.explicitUntil) {
+          hybrid.baseline = true;
+          return guarded;
+        }
         guardedState.explicitUntil = 0;
       }
+      hybrid.baseline = baseline;
       if (mute===guarded.row.mute) return guarded;
       const reason = mute ? 'HYBRID_HOLD' : 'HYBRID_RELEASE';
       return {row:{...guarded.row,mute,reason,lock:0,votes:0},
@@ -2379,7 +2436,7 @@
       _passiveFlushTimer = null;
       if (!clearing && _passiveDirty) {
         kvSet(PASSIVE_LOG_KEY, State.passiveLog);
-        kvSet(PASSIVE_META_KEY, { sessionStart: State.passiveSessionStart, version: '5.9.0' });
+        kvSet(PASSIVE_META_KEY, { sessionStart: State.passiveSessionStart, version: '5.9.1' });
         _passiveDirty = false;
       }
     }, 10000);
@@ -2400,7 +2457,7 @@
       .filter(r => r.event === 'boundary')
       .map(r => ({ type: r.type, t: r.t, trigger: r.trigger }));
     const report = {
-      version: '5.9.0',
+      version: '5.9.1',
       format: 'passive_log',
       sessionStart: new Date(State.passiveSessionStart).toISOString(),
       savedAt: new Date().toISOString(),
@@ -2418,7 +2475,7 @@
     const pad = n => String(n).padStart(2, '0');
     const d = new Date(State.passiveSessionStart);
     const n = new Date();
-    const name = `yttp_passive_${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}-${pad(n.getHours())}${pad(n.getMinutes())}_v5.9.0.json`;
+    const name = `yttp_passive_${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}-${pad(n.getHours())}${pad(n.getMinutes())}_v5.9.1.json`;
     downloadText(name, JSON.stringify(report, null, 2));
     log('Passive log auto-saved:', name, `(${State.passiveLog.length} entries)`);
   }
@@ -2966,7 +3023,7 @@
         opening?.playerMarker, start.reason==='START_REPEAT' ? opening.until-t : 0,t,channel==='TNT');
     }
     const guardedMute = guardedResult?.row.mute;
-    if (liveMode==='hybrid') guardedResult = hybridDecision(guardedResult,video,captionWindow,t);
+    if (liveMode==='hybrid') guardedResult = hybridDecision(guardedResult,video,captionWindow,t,signals,fresh,env);
     const production = guarded ? guardedResult.row : liveMode==='breakStart' ? start : primary;
     State.currentConfidence = production.score;
     State.autoMuted = production.mute;
@@ -3564,7 +3621,7 @@
     const flags = State.tuningFlags;
     const mutedCount = snaps.filter(s => s.autoMuted).length;
     const report = {
-      version: '5.9.0',
+      version: '5.9.1',
       reportType: 'tuning_session',
       sessionId: 'tuning-' + new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19),
       startTime: new Date(State.tuningStartMs).toISOString(),
@@ -3797,7 +3854,7 @@
 
     panel.innerHTML = _html(`
       <div style="display:flex;align-items:center;gap:8px;padding:10px 12px;border-bottom:1px solid #333;">
-        <div style="font-weight:600;font-size:14px;">YTTV Auto-Mute v5.9.0 — Settings</div>
+        <div style="font-weight:600;font-size:14px;">YTTV Auto-Mute v5.9.1 — Settings</div>
         <div style="margin-left:auto;display:flex;gap:8px;">
           <button id="yttp-save" style="${btnS}">Save & Apply</button>
           <button id="yttp-close" style="${btnS};background:#444">Close</button>
@@ -3963,7 +4020,7 @@
       State.passiveSessionStart = Date.now();
       State.passiveLog = [];
     }
-    passiveEvent('session_start', { version: '5.9.0', url: location.href });
+    passiveEvent('session_start', { version: '5.9.1', url: location.href });
     schedulePassiveFlush();
   }
   startPassiveSaveTimer();
@@ -3980,11 +4037,11 @@
     if (S.passiveLogging) {
       passiveEvent('session_end');
       kvSet(PASSIVE_LOG_KEY, State.passiveLog);
-      kvSet(PASSIVE_META_KEY, { sessionStart: State.passiveSessionStart, version: '5.9.0' });
+      kvSet(PASSIVE_META_KEY, { sessionStart: State.passiveSessionStart, version: '5.9.1' });
       passiveAutoSave();
     }
   });
-  log('Booted v5.9.0',{signals:SignalCollector.signals.length,phraseCategories:Object.keys(PhraseIndex.lists).length,confidenceThreshold:S.confidenceThreshold,hideCaptions:S.hideCaptions,confidenceMeter:S.showConfidenceMeter,hudSlider:S.showHudSlider});
+  log('Booted v5.9.1',{signals:SignalCollector.signals.length,phraseCategories:Object.keys(PhraseIndex.lists).length,confidenceThreshold:S.confidenceThreshold,hideCaptions:S.hideCaptions,confidenceMeter:S.showConfidenceMeter,hudSlider:S.showHudSlider});
 
   // Pinned detector from 1b86f5297fc36b14e88926275d96fc09a1b9b369. No audio, timers, storage or network.
 // YTTV Auto-Mute 4.5.2, passive decision path only.

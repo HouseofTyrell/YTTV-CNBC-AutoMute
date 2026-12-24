@@ -62,6 +62,26 @@ class Nightly(unittest.TestCase):
             self.assertIn('CNBC · Hybrid live',text)
             self.assertIn('Guarded 5.8.0',text)
 
+    def test_hybrid_591_probes_and_original_hybrid_are_separate(self):
+        trace=self.trace() | dict(v=4)
+        for row in trace['rows']:
+            row[1] |= (3<<14)|(1<<18)|(1<<22)
+            row[9] = 1<<15
+        for channel,v in [('TNT',4),('CNBC',3),('CNBC',5)]:
+            with self.assertRaises(ValueError):
+                nightly.accept(self.replay_packet(trace | dict(v=v),channel=channel))
+        nightly.accept(self.replay_packet(trace,channel='CNBC'))
+        with sqlite3.connect(nightly.ROOT/'stats.sqlite') as db:
+            runs,stats=nightly.replay.compare(db,'unassigned','CNBC',0,self.stamp*1000+999,
+                                              include_modes=True,version=4)
+            self.assertEqual(stats['probes'],[2,0,0,0,2,0])
+            self.assertEqual(runs[0].muted_ms,0)
+            self.assertEqual(next(r for r in runs if r.name()=='Hybrid 5.9.0').muted_ms,1100)
+            self.assertEqual(next(r for r in runs if r.name()=='Guarded 5.8.0').muted_ms,0)
+            text=' '.join(nightly.replay.report(db,0,self.stamp*1000+999,{}))
+            self.assertIn('CNBC · Hybrid 5.9.1 live',text)
+            self.assertIn('player root 100.0%',text)
+
     def test_guarded_traces_do_not_mix_with_earlier_production(self):
         old=self.trace()
         nightly.accept(self.replay_packet(old))
